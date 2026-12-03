@@ -80,8 +80,11 @@ const packRoutes: FastifyPluginAsync = (app) => {
     return data;
   });
 
-  app.post('/pet/packs/open', { ...auth, schema: packDocs }, async (request, reply) => {
-    const result = await clientFor(request).rpc('open_pet_pack');
+  app.post<{ Body?: { catalogVersion?: number } }>('/pet/packs/open', {
+    ...auth, schema: packDocs,
+  }, async (request, reply) => {
+    const draw = request.body?.catalogVersion === 2 ? 'open_pet_pack_v2' : 'open_pet_pack';
+    const result = await clientFor(request).rpc(draw);
     const data = result.data as OpeningResult | null;
     if (result.error || !data) {
       request.log.error({ code: result.error?.code }, 'Unable to open pet pack');
