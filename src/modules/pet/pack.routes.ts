@@ -37,12 +37,17 @@ type OpeningResult =
   | { status: 'ok'; item: string; duplicate: boolean; unopened: number }
   | { status: 'empty' };
 
+const packDocs = {
+  tags: ['Pet Packs'],
+  security: [{ bearerAuth: [] }],
+};
+
 const packRoutes: FastifyPluginAsync = (app) => {
   const auth = { preHandler: app.authenticate };
   const clientFor = (request: FastifyRequest) =>
     app.supabase.forAccessToken(session(request).token);
 
-  app.get('/pet/packs', auth, async (request, reply) => {
+  app.get('/pet/packs', { ...auth, schema: packDocs }, async (request, reply) => {
     const client = clientFor(request);
     const [packs, wallet, items] = await Promise.all([
       client.rpc('get_pet_packs'),
@@ -61,7 +66,7 @@ const packRoutes: FastifyPluginAsync = (app) => {
 
   app.post<{ Body: { quantity: number } }>('/pet/packs/buy', {
     ...auth,
-    schema: { body: { type: 'object', required: ['quantity'], additionalProperties: false, properties: { quantity: { type: 'integer', enum: [1, 5, 10] } } } },
+    schema: { ...packDocs, body: { type: 'object', required: ['quantity'], additionalProperties: false, properties: { quantity: { type: 'integer', enum: [1, 5, 10] } } } },
   }, async (request, reply) => {
     const result = await clientFor(request).rpc('buy_pet_packs', { p_quantity: request.body.quantity });
     const data = result.data as PurchaseResult | null;
@@ -75,7 +80,7 @@ const packRoutes: FastifyPluginAsync = (app) => {
     return data;
   });
 
-  app.post('/pet/packs/open', auth, async (request, reply) => {
+  app.post('/pet/packs/open', { ...auth, schema: packDocs }, async (request, reply) => {
     const result = await clientFor(request).rpc('open_pet_pack');
     const data = result.data as OpeningResult | null;
     if (result.error || !data) {
@@ -88,7 +93,7 @@ const packRoutes: FastifyPluginAsync = (app) => {
     return data;
   });
 
-  app.get('/pet/wardrobe', auth, async (request, reply) => {
+  app.get('/pet/wardrobe', { ...auth, schema: packDocs }, async (request, reply) => {
     const { data, error } = await wardrobe(clientFor(request), session(request).userId);
     if (error) {
       request.log.error({ code: error.code }, 'Unable to load pet wardrobe');
@@ -98,7 +103,7 @@ const packRoutes: FastifyPluginAsync = (app) => {
   });
 
   app.put<{ Body: WardrobeItem }>('/pet/wardrobe', {
-    ...auth, schema: { body: itemSchema },
+    ...auth, schema: { ...packDocs, body: itemSchema },
   }, async (request, reply) => {
     const { category, itemId } = request.body;
     const { error } = await clientFor(request).from('pet_wardrobe').upsert(
@@ -119,7 +124,7 @@ const packRoutes: FastifyPluginAsync = (app) => {
   });
 
   app.delete<{ Params: WardrobeItem }>('/pet/wardrobe/:category/:itemId', {
-    ...auth, schema: { params: itemSchema },
+    ...auth, schema: { ...packDocs, params: itemSchema },
   }, async (request, reply) => {
     const { category, itemId } = request.params;
     const { error } = await clientFor(request).from('pet_wardrobe').delete()
