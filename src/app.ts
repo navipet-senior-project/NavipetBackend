@@ -10,6 +10,7 @@ import authRoutes from './modules/auth/auth.routes.js';
 import healthRoutes from './modules/health/health.routes.js';
 import campusRoutes from './modules/campus/campus.routes.js';
 import wifiRoutes from './modules/campus/wifi.routes.js';
+import packRoutes from './modules/pet/pack.routes.js';
 import recentSearchesRoutes from './modules/recent-searches/recent-searches.routes.js';
 import authPlugin, {
   SupabaseJwtVerifier,
@@ -89,6 +90,7 @@ export async function buildApp(
   await app.register(authRoutes);
   await app.register(campusRoutes);
   await app.register(wifiRoutes);
+  await app.register(packRoutes);
   await app.register(recentSearchesRoutes);
   await app.register(healthRoutes);
 
