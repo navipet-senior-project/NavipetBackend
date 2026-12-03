@@ -1,6 +1,10 @@
 import type {
+  BuildingFootprint,
   CampusCategorySearch,
   CampusDestinationRecord,
+  IndoorDoorPointRecord,
+  IndoorDoorPose,
+  IndoorSkipReason,
   CampusPlacesGateway,
   CampusSearchResponse,
   ContainedDestinationCategory,
@@ -276,6 +280,59 @@ function validCoordinatePair(
   );
 }
 
+const MaxFootprintPositions = 500;
+
+// metadata.footprint is hand-loaded GeoJSON, so anything malformed is dropped
+// and the client falls back to the outdoor destination radius. Holes are
+// discarded: a courtyard still counts as arriving at the building.
+export function footprintFrom(
+  metadata: Record<string, unknown>,
+): BuildingFootprint | null {
+  const value = metadata.footprint;
+  if (typeof value !== 'object' || value === null) return null;
+  const { type, coordinates } = value as Record<string, unknown>;
+  if (type !== 'Polygon' || !Array.isArray(coordinates)) return null;
+  const ring: unknown = coordinates[0];
+  if (
+    !Array.isArray(ring) ||
+    ring.length < 4 ||
+    ring.length > MaxFootprintPositions
+  ) {
+    return null;
+  }
+  const positions: [number, number][] = [];
+  for (const position of ring) {
+    if (!Array.isArray(position)) return null;
+    const [longitude, latitude] = position as unknown[];
+    if (
+      typeof longitude !== 'number' ||
+      typeof latitude !== 'number' ||
+      !validCoordinatePair(latitude, longitude)
+    ) {
+      return null;
+    }
+    positions.push([longitude, latitude]);
+  }
+  const first = positions[0];
+  const last = positions.at(-1);
+  if (first === undefined || last === undefined) return null;
+  if (first[0] !== last[0] || first[1] !== last[1]) return null;
+  return { type: 'Polygon', coordinates: [positions] };
+}
+
+function toIndoorDoorPose(
+  door: IndoorDoorPointRecord & { headingDeg: number },
+): IndoorDoorPose {
+  return {
+    mapCode: door.mapCode,
+    frame: door.frame,
+    doorKey: door.doorKey,
+    floor: door.floor,
+    position: { x: door.x, y: door.y, z: door.z },
+    headingDeg: door.headingDeg,
+  };
+}
+
 export function toPublicCampusResult(
   destination: CampusDestinationRecord,
   subtitleOverride?: string,
@@ -290,6 +347,7 @@ export function toPublicCampusResult(
     destination.indoorDestinationId !== null &&
     destination.indoorDestinationId.trim().length > 0;
   const hasNavigation = hasOutdoor || hasIndoor;
+  const footprint = footprintFrom(destination.metadata);
   const categories = stringArray(destination.metadata.categories);
   const publicType = categories.includes('housing')
     ? 'housing'
@@ -331,12 +389,44 @@ export function toPublicCampusResult(
                   },
                 }
               : {}),
+            ...(hasOutdoor && destination.arrivalRadiusMeters !== null
+              ? { arrivalRadiusMeters: destination.arrivalRadiusMeters }
+              : {}),
+            ...(hasOutdoor && footprint !== null ? { footprint } : {}),
             ...(hasIndoor
               ? { indoorDestinationId: destination.indoorDestinationId as string }
               : {}),
           },
         }
       : {}),
+  };
+}
+
+export function withBuildingPin(
+  room: CampusDestinationRecord,
+  building: CampusDestinationRecord | null,
+): CampusDestinationRecord {
+  if (
+    room.type !== 'room' ||
+    coordinatesFor(room) !== null ||
+    building === null ||
+    building.type !== 'building' ||
+    !building.active ||
+    !building.searchable
+  ) return room;
+  const coordinates = coordinatesFor(building);
+  if (coordinates === null) return room;
+  return {
+    ...room,
+    outdoorDestinationLatitude: coordinates.latitude,
+    outdoorDestinationLongitude: coordinates.longitude,
+    arrivalRadiusMeters: room.arrivalRadiusMeters ?? building.arrivalRadiusMeters,
+    metadata: {
+      ...(building.metadata.footprint === undefined
+        ? {}
+        : { footprint: building.metadata.footprint }),
+      ...room.metadata,
+    },
   };
 }
 
@@ -356,10 +446,34 @@ function hasOutdoorDestination(result: PublicCampusResult): boolean {
   return result.navigation?.outdoorDestination !== undefined;
 }
 
+// A pinned row in the same page used to hide every pinless room. VEC 119 was
+// the only room with its own pin, so a "VEC" page dropped the other rooms.
+function inheritListedBuildingPins(
+  destinations: CampusDestinationRecord[],
+): CampusDestinationRecord[] {
+  const buildings = new Map(
+    destinations
+      .filter((destination) => destination.type === 'building')
+      .map((destination) => [destination.id, destination]),
+  );
+  return destinations.map((destination) => {
+    const building =
+      destination.parentDestinationId === null
+        ? undefined
+        : buildings.get(destination.parentDestinationId);
+    return building === undefined
+      ? destination
+      : withBuildingPin(destination, building);
+  });
+}
+
 function withDerivedOutdoorDestination(
   result: PublicCampusResult,
   outdoor: ResolvedOutdoorDestination,
+  destination: CampusDestinationRecord,
 ): PublicCampusResult {
+  const { arrivalRadiusMeters } = destination;
+  const footprint = footprintFrom(destination.metadata);
   return {
     ...result,
     ...(outdoor.attribution === undefined
@@ -367,6 +481,8 @@ function withDerivedOutdoorDestination(
       : { attribution: outdoor.attribution }),
     navigation: {
       ...result.navigation,
+      ...(arrivalRadiusMeters === null ? {} : { arrivalRadiusMeters }),
+      ...(footprint === null ? {} : { footprint }),
       outdoorDestination: {
         latitude: outdoor.latitude,
         longitude: outdoor.longitude,
@@ -466,6 +582,35 @@ export function createCampusService(dependencies: CampusServiceDependencies) {
   const outdoorFallback = createOutdoorFallbackResolver(
     dependencies.externalPlaces,
   );
+
+  async function roomResults(
+    rooms: CampusDestinationRecord[],
+    building: CampusDestinationRecord | null,
+  ): Promise<PublicCampusResult[]> {
+    let outdoor: ResolvedOutdoorDestination | null = null;
+    if (
+      building?.type === 'building' && building.active && building.searchable &&
+      coordinatesFor(building) === null &&
+      rooms.some((room) => room.type === 'room' && coordinatesFor(room) === null)
+    ) {
+      outdoor = await outdoorFallback.resolve(building);
+      if (outdoor !== null) {
+        building = {
+          ...building,
+          outdoorDestinationLatitude: outdoor.latitude,
+          outdoorDestinationLongitude: outdoor.longitude,
+        };
+      }
+    }
+    return rooms.map((room) => {
+      const inherited = withBuildingPin(room, building);
+      const result = toPublicCampusResult(inherited);
+      return outdoor === null || inherited === room
+        ? result
+        : withDerivedOutdoorDestination(result, outdoor, inherited);
+    });
+  }
+
   return {
     async autocomplete(
       input: string,
@@ -595,9 +740,10 @@ export function createCampusService(dependencies: CampusServiceDependencies) {
         }
         return {
           query: query.display,
-          results: rankRooms(rooms, query.roomIntent.roomNumber)
-            .slice(0, limit)
-            .map((room) => toPublicCampusResult(room)),
+          results: await roomResults(
+            rankRooms(rooms, query.roomIntent.roomNumber).slice(0, limit),
+            building,
+          ),
         };
       }
 
@@ -623,8 +769,8 @@ export function createCampusService(dependencies: CampusServiceDependencies) {
         )
         .slice(0, limit)
         .map(({ destination }) => destination);
-      const ranked = rankedDestinations.map((destination) =>
-        toPublicCampusResult(destination),
+      const ranked = inheritListedBuildingPins(rankedDestinations).map(
+        (destination) => toPublicCampusResult(destination),
       );
       const routableLocal = ranked.filter(hasOutdoorDestination);
       if (routableLocal.length > 0) {
@@ -641,7 +787,11 @@ export function createCampusService(dependencies: CampusServiceDependencies) {
             const result = ranked[index] as PublicCampusResult;
             return outdoor === undefined
               ? result
-              : withDerivedOutdoorDestination(result, outdoor);
+              : withDerivedOutdoorDestination(
+                  result,
+                  outdoor,
+                  destination,
+                );
           })
           .filter(hasOutdoorDestination);
         if (routableDerived.length > 0) {
@@ -664,10 +814,30 @@ export function createCampusService(dependencies: CampusServiceDependencies) {
       if (place === null || !place.active || !place.searchable) return null;
       const result = toPublicCampusResult(place);
       if (hasOutdoorDestination(result)) return result;
+      if (place.type === 'room' && place.parentDestinationId !== null) {
+        const parent = await dependencies.campusPlaces.findPlaceById(
+          place.parentDestinationId,
+        );
+        return (await roomResults([place], parent))[0] as PublicCampusResult;
+      }
       const outdoor = await outdoorFallback.resolve(place);
       return outdoor === null
         ? result
-        : withDerivedOutdoorDestination(result, outdoor);
+        : withDerivedOutdoorDestination(result, outdoor, place);
+    },
+    async findPlaceDetail(
+      id: string,
+      onIndoorSkipped?: (reason: IndoorSkipReason, doorKey: string) => void,
+    ): Promise<PublicCampusResult | null> {
+      const result = await this.findPlace(id);
+      if (!result?.navigation?.indoorDestinationId) return result;
+      const door = await dependencies.campusPlaces.findIndoorDoorPoint(result.id);
+      if (door === null) return result;
+      if (door.headingDeg === null) {
+        onIndoorSkipped?.('missing-heading', door.doorKey);
+        return result;
+      }
+      return { ...result, indoor: toIndoorDoorPose({ ...door, headingDeg: door.headingDeg }) };
     },
     async searchRooms(buildingCode: string, input: string, limit: number) {
       const building = await dependencies.campusPlaces.findBuildingByCode(
@@ -690,10 +860,12 @@ export function createCampusService(dependencies: CampusServiceDependencies) {
           name: building.name,
         },
         query: query.display,
-        results: rankRooms(rooms, roomQuery)
-          .filter((room) => room.active && room.searchable && room.type === 'room')
-          .slice(0, limit)
-          .map((room) => toPublicCampusResult(room)),
+        results: await roomResults(
+          rankRooms(rooms, roomQuery)
+            .filter((room) => room.active && room.searchable && room.type === 'room')
+            .slice(0, limit),
+          building,
+        ),
       };
     },
   };

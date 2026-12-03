@@ -4,6 +4,7 @@ import type { FastifyInstance } from 'fastify';
 
 import { buildApp } from './app.js';
 import { parseEnv, type RawEnvironment } from './config/env.js';
+import { startOrphanAvatarCleanup } from './modules/profiles/profiles.cleanup.js';
 
 type ShutdownSignal = 'SIGINT' | 'SIGTERM';
 
@@ -50,6 +51,10 @@ export async function startServer(
   const env = parseEnv(input);
   const app = await buildApp({ env });
   registerShutdownHandlers(app, registrar);
+  const stopAvatarCleanup = startOrphanAvatarCleanup(app);
+  app.addHook('onClose', () => {
+    stopAvatarCleanup();
+  });
   const listenAddress = await app.listen({ host: env.HOST, port: env.PORT });
   if (env.DOCS_ENABLED) {
     const publicAddress = input.RENDER_EXTERNAL_URL ?? listenAddress;

@@ -3,7 +3,9 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   attachIndoorDestinationIds,
   createCampusService,
+  footprintFrom,
   normalizeCampusQuery,
+  withBuildingPin,
 } from '../../src/modules/campus/campus.service.js';
 import type {
   CampusDestinationRecord,
@@ -28,6 +30,7 @@ function destination(
     longitude: null,
     outdoorDestinationLatitude: null,
     outdoorDestinationLongitude: null,
+    arrivalRadiusMeters: null,
     source: 'csulb_building_names_codes',
     active: true,
     searchable: true,
@@ -48,6 +51,7 @@ function gateways(records: CampusDestinationRecord[]): {
       searchCategoryDestinations: vi.fn().mockResolvedValue(records),
       listProximityDestinations: vi.fn().mockResolvedValue(records),
       findPlaceById: vi.fn().mockResolvedValue(null),
+      findIndoorDoorPoint: vi.fn().mockResolvedValue(null),
       findBuildingByCode: vi.fn().mockResolvedValue(null),
       searchBuildingRooms: vi.fn().mockResolvedValue([]),
       searchBuildingChildren: vi.fn().mockResolvedValue([]),
@@ -57,6 +61,33 @@ function gateways(records: CampusDestinationRecord[]): {
     },
   };
 }
+
+describe('footprintFrom', () => {
+  const ring: [number, number][] = [
+    [-118.1105, 33.7831],
+    [-118.1102, 33.7831],
+    [-118.1102, 33.7825],
+    [-118.1105, 33.7831],
+  ];
+
+  it('keeps the outer ring of a closed polygon and drops holes and altitude', () => {
+    const withAltitude = ring.map(([lng, lat]) => [lng, lat, 12]);
+    expect(
+      footprintFrom({ footprint: { type: 'Polygon', coordinates: [withAltitude, ring] } }),
+    ).toEqual({ type: 'Polygon', coordinates: [ring] });
+  });
+
+  it.each([
+    ['missing', {}],
+    ['not a polygon', { footprint: { type: 'Point', coordinates: [ring] } }],
+    ['too few positions', { footprint: { type: 'Polygon', coordinates: [ring.slice(1)] } }],
+    ['open ring', { footprint: { type: 'Polygon', coordinates: [[...ring.slice(0, 3), [-118.1, 33.78]]] } }],
+    ['out-of-range latitude', { footprint: { type: 'Polygon', coordinates: [[[0, 91], ...ring.slice(1)]] } }],
+    ['string position', { footprint: { type: 'Polygon', coordinates: [['x', ...ring.slice(1)]] } }],
+  ])('rejects %s', (_label, metadata) => {
+    expect(footprintFrom(metadata)).toBeNull();
+  });
+});
 
 describe('normalizeCampusQuery', () => {
   it.each([
@@ -81,6 +112,313 @@ describe('normalizeCampusQuery', () => {
       meaningfulLength: 13,
       roomIntent: null,
     });
+  });
+});
+
+describe('room building pins', () => {
+  const footprint = {
+    type: 'Polygon',
+    coordinates: [[[-118.111, 33.783], [-118.110, 33.783], [-118.110, 33.782], [-118.111, 33.783]]],
+  };
+  const building = destination({
+    code: 'VEC', buildingCode: 'VEC', name: 'Vivian Engineering Center',
+    outdoorDestinationLatitude: 33.78288325, outdoorDestinationLongitude: -118.11034222,
+    arrivalRadiusMeters: 10, metadata: { footprint },
+  });
+  const room = destination({
+    id: '00000000-0000-4000-8000-000000000119', type: 'room',
+    name: 'VEC 119', buildingCode: 'VEC', roomNumber: '119', floorNumber: '1',
+    parentDestinationId: building.id, parentName: building.name,
+    indoorDestinationId: 'VEC119', metadata: { categories: ['room'] },
+  });
+  const navigation = {
+    outdoorDestination: { latitude: 33.78288325, longitude: -118.11034222 },
+    arrivalRadiusMeters: 10, footprint, indoorDestinationId: 'VEC119',
+  };
+
+  it.each(['VEC119', 'VEC 119', 'vec-119'])('inherits the building pin for %s without changing room identity', async (query) => {
+    const deps = gateways([building]);
+    deps.campusPlaces.searchBuildingRooms = vi.fn().mockResolvedValue([room]);
+    const result = await createCampusService(deps).autocomplete(query, 10);
+    expect(result.results[0]).toMatchObject({
+      id: room.id, type: 'room', title: 'VEC 119',
+      subtitle: 'Vivian Engineering Center · Floor 1', navigation,
+    });
+    expect(room.outdoorDestinationLatitude).toBeNull();
+  });
+
+  it('inherits building navigation for rooms without an indoor pose in searchRooms', async () => {
+    const deps = gateways([]);
+    deps.campusPlaces.findBuildingByCode = vi.fn().mockResolvedValue(building);
+    deps.campusPlaces.searchBuildingRooms = vi.fn().mockResolvedValue([{ ...room, indoorDestinationId: null }]);
+    const result = await createCampusService(deps).searchRooms('VEC', '119', 10);
+    expect(result?.results[0]?.navigation).toEqual({
+      outdoorDestination: navigation.outdoorDestination, arrivalRadiusMeters: 10, footprint,
+    });
+  });
+
+  it('keeps room radius and footprint when inheriting a building pin', async () => {
+    const roomFootprint = {
+      type: 'Polygon',
+      coordinates: [[[-118.112, 33.784], [-118.110, 33.784], [-118.110, 33.782], [-118.112, 33.784]]],
+    };
+    const deps = gateways([building]);
+    deps.campusPlaces.searchBuildingRooms = vi.fn().mockResolvedValue([{
+      ...room, arrivalRadiusMeters: 5, metadata: { footprint: roomFootprint, categories: ['room'] },
+    }]);
+    const result = await createCampusService(deps).autocomplete('VEC119', 10);
+    expect(result.results[0]?.navigation).toEqual({
+      outdoorDestination: navigation.outdoorDestination, arrivalRadiusMeters: 5,
+      footprint: roomFootprint, indoorDestinationId: 'VEC119',
+    });
+  });
+
+  it('fetches the canonical parent for a pinless room lookup', async () => {
+    const deps = gateways([]);
+    const findPlace = vi.fn((id: string) => Promise.resolve(id === room.id ? room : id === building.id ? building : null));
+    deps.campusPlaces.findPlaceById = findPlace;
+    const externalSearch = vi.fn().mockResolvedValue([]);
+    deps.externalPlaces.searchExternalPlaces = externalSearch;
+    const result = await createCampusService(deps).findPlace(room.id);
+    expect(result).toMatchObject({ id: room.id, title: 'VEC 119', navigation });
+    expect(findPlace).toHaveBeenNthCalledWith(2, building.id);
+    expect(externalSearch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['missing', null],
+    ['inactive', { ...building, active: false }],
+    ['unsearchable', { ...building, searchable: false }],
+    ['not a building', { ...building, type: 'amenity' as const }],
+    ['pinless', { ...building, outdoorDestinationLatitude: null, outdoorDestinationLongitude: null }],
+    ['invalid pin', { ...building, outdoorDestinationLatitude: 91 }],
+  ])('keeps a room pinless when its parent is %s', async (_label, parent) => {
+    const deps = gateways([]);
+    deps.campusPlaces.findPlaceById = vi.fn((id: string) => Promise.resolve(id === room.id ? room : parent));
+    const externalSearch = vi.fn().mockResolvedValue([]);
+    deps.externalPlaces.searchExternalPlaces = externalSearch;
+    const result = await createCampusService(deps).findPlace(room.id);
+    expect(result?.navigation).toEqual({ indoorDestinationId: 'VEC119' });
+    if (parent?.type === 'building' && parent.active && parent.searchable) {
+      expect(externalSearch).toHaveBeenCalledWith(building.name, 5);
+    } else {
+      expect(externalSearch).not.toHaveBeenCalled();
+    }
+  });
+
+  describe.each(['autocomplete', 'findPlace', 'searchRooms'] as const)('%s with a derived building pin', (path) => {
+    async function lookup(deps: ReturnType<typeof gateways>, target = room) {
+      const service = createCampusService(deps);
+      if (path === 'findPlace') return service.findPlaceDetail(target.id);
+      if (path === 'searchRooms') return (await service.searchRooms('VEC', '119', 10))?.results[0];
+      return (await service.autocomplete('VEC 119', 10)).results[0];
+    }
+
+    function fallbackGateways(target = room) {
+      const pinlessBuilding = {
+        ...building, outdoorDestinationLatitude: null, outdoorDestinationLongitude: null,
+        arrivalRadiusMeters: null,
+      };
+      const deps = gateways([pinlessBuilding]);
+      deps.campusPlaces.findBuildingByCode = vi.fn().mockResolvedValue(pinlessBuilding);
+      deps.campusPlaces.findPlaceById = vi.fn((id: string) => Promise.resolve(
+        id === target.id ? target : id === building.id ? pinlessBuilding : null,
+      ));
+      deps.campusPlaces.searchBuildingRooms = vi.fn().mockResolvedValue([target]);
+      const externalSearch = vi.fn().mockResolvedValue([{
+        id: 'mapbox-vec', name: building.name, description: building.name,
+        latitude: 33.78288325, longitude: -118.11034222,
+        attribution: '© Mapbox and its suppliers',
+      }]);
+      deps.externalPlaces.searchExternalPlaces = externalSearch;
+      return { ...deps, externalSearch };
+    }
+
+    it('inherits the fallback pin, parent footprint and attribution while keeping room identity', async () => {
+      const target = { ...room, metadata: { ...room.metadata, footprint } };
+      const deps = fallbackGateways(target);
+      deps.campusPlaces.findIndoorDoorPoint = vi.fn().mockResolvedValue({
+        mapCode: 'MSET_XTBY7AM7ZK77', frame: 'multiset-mapset', doorKey: 'VEC119',
+        floor: '1', x: -5.7651, y: -1.8186, z: 22.6689, headingDeg: 185.36,
+      });
+      const result = await lookup(deps, target);
+      expect(result).toMatchObject({
+        id: room.id, type: 'room', title: 'VEC 119',
+        subtitle: 'Vivian Engineering Center · Floor 1',
+        attribution: '© Mapbox and its suppliers',
+        navigation: {
+          outdoorDestination: { latitude: 33.78288325, longitude: -118.11034222 },
+          footprint, indoorDestinationId: 'VEC119',
+        },
+      });
+      expect(result?.navigation).not.toHaveProperty('arrivalRadiusMeters');
+      if (path === 'findPlace') {
+        expect(result?.indoor).toEqual({
+          mapCode: 'MSET_XTBY7AM7ZK77', frame: 'multiset-mapset', doorKey: 'VEC119',
+          floor: '1', position: { x: -5.7651, y: -1.8186, z: 22.6689 }, headingDeg: 185.36,
+        });
+      }
+      expect(deps.externalSearch).toHaveBeenCalledWith(building.name, 5);
+      expect(room.outdoorDestinationLatitude).toBeNull();
+    });
+
+    it('keeps an existing room pin without searching externally', async () => {
+      const target = { ...room, latitude: 33.78, longitude: -118.11 };
+      const deps = fallbackGateways(target);
+      const result = await lookup(deps, target);
+      expect(result?.navigation).toEqual({
+        outdoorDestination: { latitude: 33.78, longitude: -118.11 }, indoorDestinationId: 'VEC119',
+      });
+      expect(result).not.toHaveProperty('attribution');
+      expect(deps.externalSearch).not.toHaveBeenCalled();
+    });
+
+    it('preserves room navigation overrides when using the fallback', async () => {
+      const roomFootprint = {
+        type: 'Polygon',
+        coordinates: [[[-118.112, 33.784], [-118.110, 33.784], [-118.110, 33.782], [-118.112, 33.784]]],
+      };
+      const target = { ...room, arrivalRadiusMeters: 5, metadata: { footprint: roomFootprint } };
+      const result = await lookup(fallbackGateways(target), target);
+      expect(result?.navigation).toEqual({
+        outdoorDestination: { latitude: 33.78288325, longitude: -118.11034222 },
+        arrivalRadiusMeters: 5, footprint: roomFootprint, indoorDestinationId: 'VEC119',
+      });
+    });
+
+    it('keeps the room pinless without error when fallback finds nothing', async () => {
+      const deps = fallbackGateways();
+      deps.externalPlaces.searchExternalPlaces = vi.fn().mockResolvedValue([]);
+      const result = await lookup(deps);
+      expect(result).toMatchObject({ id: room.id, title: 'VEC 119' });
+      expect(result?.navigation).toEqual({ indoorDestinationId: 'VEC119' });
+      expect(result).not.toHaveProperty('attribution');
+    });
+  });
+
+  it.each([
+    { latitude: 33.78, longitude: -118.11 },
+    { outdoorDestinationLatitude: 33.78, outdoorDestinationLongitude: -118.11 },
+  ])('keeps a room own pin and avoids a parent lookup: %j', async (coordinates) => {
+    const ownRoom = { ...room, ...coordinates };
+    const deps = gateways([building]);
+    const findPlace = vi.fn().mockResolvedValue(ownRoom);
+    deps.campusPlaces.findPlaceById = findPlace;
+    deps.campusPlaces.searchBuildingRooms = vi.fn().mockResolvedValue([ownRoom]);
+    const service = createCampusService(deps);
+    const lookup = await service.findPlace(room.id);
+    const search = await service.autocomplete('VEC119', 10);
+    for (const result of [lookup, search.results[0]]) {
+      expect(result?.navigation).toEqual({ outdoorDestination: { latitude: 33.78, longitude: -118.11 }, indoorDestinationId: 'VEC119' });
+    }
+    expect(findPlace).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['entrance', 'amenity'] as const)('leaves non-room %s records unchanged', async (type) => {
+    const child = { ...room, type, indoorDestinationId: null };
+    expect(withBuildingPin(child, building)).toBe(child);
+    const deps = gateways([]);
+    const findPlace = vi.fn().mockResolvedValue(child);
+    deps.campusPlaces.findPlaceById = findPlace;
+    const result = await createCampusService(deps).findPlace(child.id);
+    expect(result).not.toHaveProperty('navigation');
+    expect(findPlace).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('VEC room autocomplete', () => {
+  const footprint = {
+    type: 'Polygon',
+    coordinates: [[[-118.111, 33.783], [-118.110, 33.783], [-118.110, 33.782], [-118.111, 33.783]]],
+  };
+  const building = destination({
+    id: '00000000-0000-4000-8000-0000000000b1',
+    code: 'VEC',
+    buildingCode: 'VEC',
+    name: 'Vivian Engineering Center',
+    outdoorDestinationLatitude: 33.78288325,
+    outdoorDestinationLongitude: -118.11034222,
+    arrivalRadiusMeters: 10,
+    metadata: { footprint },
+  });
+  const floor1 = ['119', '120', '121', '124', '127', '128', '132', '134', '136'];
+  const floor2 = ['201', '202', '215', '217', '218', '220', '224', '227'];
+  const rooms = [...floor1, ...floor2].map((roomNumber) => destination({
+    id: `00000000-0000-4000-8000-${roomNumber.padStart(12, '0')}`,
+    type: 'room',
+    name: `VEC ${roomNumber}`,
+    code: `VEC-${roomNumber}`,
+    aliases: [`Vivian Engineering Center ${roomNumber}`],
+    parentDestinationId: building.id,
+    parentName: building.name,
+    buildingCode: 'VEC',
+    roomNumber,
+    floorNumber: roomNumber.startsWith('1') ? '1' : '2',
+    ...(roomNumber === '119'
+      ? {
+          outdoorDestinationLatitude: 33.78288325,
+          outdoorDestinationLongitude: -118.11034222,
+        }
+      : {}),
+    indoorDestinationId: `VEC${roomNumber}`,
+    metadata: {},
+  }));
+
+  function vecService() {
+    const deps = gateways([building, ...rooms]);
+    deps.campusPlaces.searchBuildingRooms = vi.fn(
+      (buildingId: string, query: string, limit: number) =>
+        Promise.resolve(
+          rooms
+            .filter((room) =>
+              room.parentDestinationId === buildingId
+              && (room.roomNumber ?? '').toUpperCase().startsWith(query.toUpperCase()),
+            )
+            .slice(0, limit),
+        ),
+    );
+    return createCampusService(deps);
+  }
+
+  it('lists every floor-1 VEC room when only VEC 119 has its own pin', async () => {
+    const result = await vecService().autocomplete('VEC', 10);
+    expect(result.results.map((item) => item.title)).toEqual([
+      'Vivian Engineering Center',
+      ...floor1.map((roomNumber) => `VEC ${roomNumber}`),
+    ]);
+    const room120 = result.results.find((item) => item.title === 'VEC 120');
+    expect(room120?.navigation?.outdoorDestination).toEqual({
+      latitude: 33.78288325,
+      longitude: -118.11034222,
+    });
+  });
+
+  it('drops a pinless room whose building is not on the page', async () => {
+    const orphan = destination({
+      id: '00000000-0000-4000-8000-0000000009ff',
+      type: 'room',
+      name: 'VEC 119 Annex',
+      parentDestinationId: '00000000-0000-4000-8000-0000000000ee',
+      buildingCode: 'ANX',
+      roomNumber: '119',
+      metadata: {},
+    });
+    const result = await createCampusService(
+      gateways([rooms[0] as CampusDestinationRecord, orphan]),
+    ).autocomplete('VEC', 10);
+    expect(result.results.map((item) => item.title)).toEqual(['VEC 119']);
+  });
+
+  it.each<[string, string[]]>([
+    ['VEC 11', ['VEC 119']],
+    ['VEC 12', ['VEC 120', 'VEC 121', 'VEC 124', 'VEC 127', 'VEC 128']],
+    ['VEC 2', floor2.map((roomNumber) => `VEC ${roomNumber}`)],
+    ...[...floor1, ...floor2].map(
+      (roomNumber): [string, string[]] => [`VEC ${roomNumber}`, [`VEC ${roomNumber}`]],
+    ),
+  ])('autocompletes %s', async (query, titles) => {
+    const result = await vecService().autocomplete(query, 10);
+    expect(result.results.map((item) => item.title)).toEqual(titles);
   });
 });
 
@@ -727,5 +1065,96 @@ describe('campus autocomplete service', () => {
     });
 
     expect(result).toMatchObject({ proximity: { intent, status: 'ok' }, results: [] });
+  });
+
+  describe('findPlaceDetail', () => {
+    const verified = { latitude: 33.7823, longitude: -118.1107 };
+    const door = {
+      doorKey: 'VEC119',
+      mapCode: 'MSET_XTBY7AM7ZK77',
+      frame: 'multiset-mapset',
+      floor: '1',
+      x: -5.7651,
+      y: -1.8186,
+      z: 22.6689,
+      headingDeg: 185.36,
+    };
+
+    it('adds the door pose to a room with an indoor id', async () => {
+      const room = destination({ type: 'room', ...verified, indoorDestinationId: 'VEC119' });
+      const deps = gateways([]);
+      deps.campusPlaces.findPlaceById = vi.fn().mockResolvedValue(room);
+      const findDoor = vi.fn().mockResolvedValue(door);
+      deps.campusPlaces.findIndoorDoorPoint = findDoor;
+
+      const place = await createCampusService(deps).findPlaceDetail(room.id);
+
+      expect(findDoor).toHaveBeenCalledWith(room.id);
+      expect(place?.indoor).toEqual({
+        mapCode: 'MSET_XTBY7AM7ZK77',
+        frame: 'multiset-mapset',
+        doorKey: 'VEC119',
+        floor: '1',
+        position: { x: -5.7651, y: -1.8186, z: 22.6689 },
+        headingDeg: 185.36,
+      });
+      expect(place?.navigation?.indoorDestinationId).toBe('VEC119');
+    });
+
+    it('skips the door lookup for a place without an indoor id', async () => {
+      const building = destination(verified);
+      const deps = gateways([]);
+      deps.campusPlaces.findPlaceById = vi.fn().mockResolvedValue(building);
+      const findDoor = vi.fn();
+      deps.campusPlaces.findIndoorDoorPoint = findDoor;
+
+      const place = await createCampusService(deps).findPlaceDetail(building.id);
+
+      expect(findDoor).not.toHaveBeenCalled();
+      expect(place).not.toHaveProperty('indoor');
+    });
+
+    it('omits indoor when the indoor id has no active door', async () => {
+      const room = destination({ type: 'room', ...verified, indoorDestinationId: 'multiset-ref' });
+      const deps = gateways([]);
+      deps.campusPlaces.findPlaceById = vi.fn().mockResolvedValue(room);
+      deps.campusPlaces.findIndoorDoorPoint = vi.fn().mockResolvedValue(null);
+
+      const place = await createCampusService(deps).findPlaceDetail(room.id);
+
+      expect(place).not.toHaveProperty('indoor');
+      expect(place?.navigation?.indoorDestinationId).toBe('multiset-ref');
+    });
+
+    it('omits indoor and reports a door without a heading', async () => {
+      const room = destination({ type: 'room', ...verified, indoorDestinationId: 'VEC119' });
+      const deps = gateways([]);
+      deps.campusPlaces.findPlaceById = vi.fn().mockResolvedValue(room);
+      deps.campusPlaces.findIndoorDoorPoint = vi.fn().mockResolvedValue({ ...door, headingDeg: null });
+      const onSkipped = vi.fn();
+
+      const place = await createCampusService(deps).findPlaceDetail(room.id, onSkipped);
+
+      expect(place).not.toHaveProperty('indoor');
+      expect(onSkipped).toHaveBeenCalledWith('missing-heading', 'VEC119');
+    });
+
+    it('returns null without a door lookup when the place is missing', async () => {
+      const deps = gateways([]);
+      const findDoor = vi.fn();
+      deps.campusPlaces.findIndoorDoorPoint = findDoor;
+
+      await expect(createCampusService(deps).findPlaceDetail('missing')).resolves.toBeNull();
+      expect(findDoor).not.toHaveBeenCalled();
+    });
+
+    it('propagates a door lookup failure', async () => {
+      const room = destination({ type: 'room', ...verified, indoorDestinationId: 'VEC119' });
+      const deps = gateways([]);
+      deps.campusPlaces.findPlaceById = vi.fn().mockResolvedValue(room);
+      deps.campusPlaces.findIndoorDoorPoint = vi.fn().mockRejectedValue(new Error('db down'));
+
+      await expect(createCampusService(deps).findPlaceDetail(room.id)).rejects.toThrow('db down');
+    });
   });
 });

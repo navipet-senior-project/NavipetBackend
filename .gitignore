@@ -16,6 +16,18 @@ coverage/
 
 # Local agent planning artifacts
 docs/superpowers/plans/
+.superpowers/
 .agents/
 .mcp.json
 skills-lock.json
+
+# TypeScript and tooling caches
+*.tsbuildinfo
+.eslintcache
+.vitest/
+
+# Personal agent/editor settings
+.claude/settings.local.json
+
+# OS files
+Thumbs.db

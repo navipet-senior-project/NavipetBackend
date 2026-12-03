@@ -5,6 +5,9 @@ create table if not exists public.profiles (
   id uuid primary key references auth.users(id) on delete cascade,
   display_name text not null default 'NaviPet Explorer'
     check (char_length(display_name) between 1 and 80),
+  email text,
+  role text check (role in ('student', 'professor')),
+  avatar_path text not null default 'defaults/avatar.webp',
   avatar_color bigint not null default 4294946816,
   gems integer not null default 0 check (gems >= 0),
   level integer not null default 1 check (level >= 1),
@@ -13,6 +16,42 @@ create table if not exists public.profiles (
 );
 
 alter table public.profiles enable row level security;
+
+-- Avatars are written only by the backend's service role, which enforces the
+-- size and image-type checks; `authenticated` has no storage.objects policies
+-- on this bucket. Objects are served through short-lived signed URLs.
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values (
+  'avatars',
+  'avatars',
+  false,
+  5242880,
+  array['image/jpeg', 'image/png', 'image/webp']
+)
+on conflict (id) do update set
+  public = false,
+  file_size_limit = excluded.file_size_limit,
+  allowed_mime_types = excluded.allowed_mime_types;
+
+drop policy if exists "Avatar files are publicly readable" on storage.objects;
+drop policy if exists "Users can upload their avatar files" on storage.objects;
+drop policy if exists "Users can update their avatar files" on storage.objects;
+drop policy if exists "Users can delete their avatar files" on storage.objects;
+
+grant select on table public.profiles to authenticated;
+-- profiles.email mirrors auth.users.email and is written only by the
+-- on_auth_user_email_changed trigger, so it is left out of the update grant.
+revoke update on table public.profiles from anon, authenticated;
+grant update (
+  display_name,
+  role,
+  avatar_path,
+  avatar_color,
+  gems,
+  level,
+  updated_at
+) on table public.profiles to authenticated;
+grant select, update on table public.profiles to service_role;
 
 drop policy if exists "Profiles are readable by their owner" on public.profiles;
 create policy "Profiles are readable by their owner"
@@ -31,7 +70,7 @@ language plpgsql
 security definer set search_path = ''
 as $$
 begin
-  insert into public.profiles (id, display_name)
+  insert into public.profiles (id, display_name, email, role)
   values (
     new.id,
     coalesce(
@@ -40,7 +79,12 @@ begin
         when new.is_anonymous then 'Guest Explorer'
         else split_part(coalesce(new.email, 'NaviPet Explorer'), '@', 1)
       end
-    )
+    ),
+    new.email,
+    case
+      when new.raw_user_meta_data ->> 'role' in ('student', 'professor')
+        then new.raw_user_meta_data ->> 'role'
+    end
   )
   on conflict (id) do nothing;
   return new;
@@ -51,6 +95,28 @@ drop trigger if exists on_auth_user_created on auth.users;
 create trigger on_auth_user_created
   after insert on auth.users
   for each row execute procedure public.handle_new_user();
+
+-- Supabase Auth is the authority for a user's email; mirror every change into
+-- the profile so the two cannot drift apart.
+create or replace function public.handle_user_email_change()
+returns trigger
+language plpgsql
+security definer set search_path = ''
+as $$
+begin
+  update public.profiles
+  set email = new.email
+  where id = new.id;
+  return new;
+end;
+$$;
+
+drop trigger if exists on_auth_user_email_changed on auth.users;
+create trigger on_auth_user_email_changed
+  after update of email on auth.users
+  for each row
+  when (old.email is distinct from new.email)
+  execute procedure public.handle_user_email_change();
 
 create or replace function public.set_updated_at()
 returns trigger
@@ -75,18 +141,29 @@ create table if not exists public.classes (
   user_id uuid not null references auth.users(id) on delete cascade,
   course_code text not null check (char_length(course_code) between 1 and 30),
   course_name text not null check (char_length(course_name) between 1 and 100),
-  building text not null check (char_length(building) between 1 and 100),
+  building text not null,
   room text not null default '',
   weekdays smallint[] not null default '{}' check (weekdays <@ array[1,2,3,4,5,6,7]::smallint[]),
   start_time time not null default '09:00',
-  latitude double precision not null,
-  longitude double precision not null,
+  end_time time not null default '10:00' check (end_time > start_time),
+  -- Online classes have no physical location: building may be empty and
+  -- coordinates are null. In-person classes require both.
+  is_online boolean not null default false,
+  latitude double precision,
+  longitude double precision,
   created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now()
+  updated_at timestamptz not null default now(),
+  constraint classes_building_check
+    check (char_length(building) <= 100 and (is_online or char_length(building) >= 1)),
+  constraint classes_in_person_coordinates_check
+    check (is_online or (latitude is not null and longitude is not null))
 );
 
 create index if not exists classes_user_id_idx on public.classes(user_id);
 alter table public.classes enable row level security;
+revoke all on table public.classes from anon;
+grant select, insert, update, delete on table public.classes to authenticated;
+grant select, insert, update, delete on table public.classes to service_role;
 
 drop policy if exists "Classes are readable by their owner" on public.classes;
 create policy "Classes are readable by their owner" on public.classes
@@ -108,6 +185,49 @@ for delete using ((select auth.uid()) = user_id);
 drop trigger if exists classes_set_updated_at on public.classes;
 create trigger classes_set_updated_at before update on public.classes
 for each row execute procedure public.set_updated_at();
+
+-- Race-proof backstop for the API's schedule-conflict check. Two concurrent
+-- adds for one user can both pass the service check; this trigger serializes
+-- them with a per-user transaction advisory lock and rejects any class whose
+-- time overlaps another class of the same user on a shared weekday. Intervals
+-- are half-open, so back-to-back classes (09:00-10:00, 10:00-11:00) are fine.
+-- A class with no weekdays is asynchronous and never conflicts.
+-- SECURITY INVOKER: the lookup runs under the caller's RLS, which already
+-- limits it to the caller's own classes.
+create or replace function public.classes_prevent_time_conflict()
+returns trigger
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+begin
+  if cardinality(new.weekdays) = 0 then
+    return new;
+  end if;
+
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('classes:' || new.user_id::text, 0));
+
+  if exists (
+    select 1
+    from public.classes existing
+    where existing.user_id = new.user_id
+      and existing.id <> new.id
+      and existing.weekdays && new.weekdays
+      and existing.start_time < new.end_time
+      and existing.end_time > new.start_time
+  ) then
+    raise exception 'class time conflict'
+      using errcode = 'exclusion_violation';
+  end if;
+
+  return new;
+end;
+$$;
+
+drop trigger if exists classes_prevent_time_conflict on public.classes;
+create trigger classes_prevent_time_conflict
+before insert or update of user_id, weekdays, start_time, end_time on public.classes
+for each row execute procedure public.classes_prevent_time_conflict();
 
 -- Recovery sessions must remain distinguishable from ordinary sessions after a
 -- refresh. Supabase keeps one session_id across the token pair's lifetime, so
@@ -195,7 +315,7 @@ create table if not exists public.task_completions (
   user_id uuid not null references auth.users(id) on delete cascade,
   class_id uuid not null references public.classes(id) on delete cascade,
   task_date date not null,
-  task_kind text not null check (task_kind in ('attend', 'prepare')),
+  task_kind text not null check (task_kind in ('attend', 'prepare', 'attend_online')),
   completed_at timestamptz not null default now(),
   primary key (user_id, class_id, task_date, task_kind)
 );

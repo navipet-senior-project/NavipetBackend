@@ -12,6 +12,53 @@ interface ErrorBody {
   };
 }
 
+function causeMessage(cause: unknown): string | undefined {
+  if (cause instanceof Error) return cause.message;
+  if (typeof cause !== 'object' || cause === null || !('message' in cause)) {
+    return undefined;
+  }
+  const message = cause.message;
+  return typeof message === 'string' ? message : undefined;
+}
+
+function causeShape(cause: unknown): { causeType: string; causeKeys?: string[]; causeText?: string } {
+  if (cause === null) return { causeType: 'null' };
+  if (typeof cause === 'object') {
+    let serialized: string | undefined;
+    try {
+      serialized = JSON.stringify(cause);
+    } catch {
+      serialized = undefined;
+    }
+    return {
+      causeType: 'object',
+      causeKeys: Object.keys(cause),
+      ...(serialized === undefined ? {} : { causeText: serialized }),
+    };
+  }
+  if (typeof cause === 'undefined') return { causeType: 'undefined' };
+  if (typeof cause === 'string') return { causeType: 'string', causeText: cause };
+  if (typeof cause === 'number' || typeof cause === 'boolean' || typeof cause === 'bigint') {
+    return { causeType: typeof cause, causeText: cause.toString() };
+  }
+  return { causeType: typeof cause };
+}
+
+// Shared by JSON error logs and the pretty request summary, so diagnostics agree.
+export function appErrorLogFields(error: AppError, development: boolean) {
+  const upstreamCause = error.originalCause ?? error.cause;
+  const upstreamMessage = development
+    ? causeMessage(upstreamCause) ?? error.message
+    : undefined;
+  return {
+    errorCode: error.code,
+    errorName: error.name,
+    statusCode: error.statusCode,
+    ...(upstreamMessage === undefined ? {} : { upstreamMessage }),
+    ...(development ? causeShape(upstreamCause) : {}),
+  };
+}
+
 function body(code: string, message: string, requestId: string): ErrorBody {
   return { error: { code, message, requestId } };
 }
@@ -22,7 +69,7 @@ const invalidRequestParserCodes = new Set([
   'FST_ERR_CTP_INVALID_JSON_BODY',
 ]);
 
-const errorHandlerPlugin: FastifyPluginCallback = (fastify, _options, done) => {
+const errorHandlerPlugin: FastifyPluginCallback<{ prettyRequestLogging?: boolean }> = (fastify, options, done) => {
   fastify.setNotFoundHandler((request, reply) => {
     return reply
       .status(404)
@@ -64,28 +111,31 @@ const errorHandlerPlugin: FastifyPluginCallback = (fastify, _options, done) => {
 
     if (error instanceof AppError) {
       if (error.statusCode >= 500) {
-        request.log.error(
-          {
-            errorCode: error.code,
-            errorName: error.name,
-            statusCode: error.statusCode,
-          },
-          'Application request failed',
-        );
+        if (!options.prettyRequestLogging) {
+          request.log.error(
+            appErrorLogFields(error, fastify.config.NODE_ENV === 'development'),
+            'Application request failed',
+          );
+        }
         return reply.status(error.statusCode).send(
           body(
-            ErrorCode.INTERNAL_ERROR,
-            'Internal server error',
+            error.code === ErrorCode.INDOOR_AR_UNAVAILABLE
+              ? ErrorCode.INDOOR_AR_UNAVAILABLE : ErrorCode.INTERNAL_ERROR,
+            error.code === ErrorCode.INDOOR_AR_UNAVAILABLE
+              ? 'Indoor AR token service is not configured' : 'Internal server error',
             request.id,
           ),
         );
       }
+      const errorBody = body(error.code, error.message, request.id);
       return reply
         .status(error.statusCode)
-        .send(body(error.code, error.message, request.id));
+        .send({ error: { ...error.details, ...errorBody.error } });
     }
 
-    request.log.error({ errorName: error.name }, 'Unhandled request failure');
+    if (!options.prettyRequestLogging) {
+      request.log.error({ errorName: error.name }, 'Unhandled request failure');
+    }
     return reply.status(500).send(
       body(ErrorCode.INTERNAL_ERROR, 'Internal server error', request.id),
     );

@@ -15,6 +15,8 @@ import {
   DEFAULT_AUTH_FORGOT_PASSWORD_RATE_LIMIT_WINDOW,
   DEFAULT_AUTH_VERIFY_OTP_RATE_LIMIT_MAX,
   DEFAULT_AUTH_VERIFY_OTP_RATE_LIMIT_WINDOW,
+  DEFAULT_AUTH_CHANGE_EMAIL_RATE_LIMIT_MAX,
+  DEFAULT_AUTH_CHANGE_EMAIL_RATE_LIMIT_WINDOW,
 } from './constants.js';
 
 const HttpUrl = Type.String({ pattern: '^https?://[^\\s]+$' });
@@ -37,6 +39,7 @@ const EnvironmentSchema = Type.Object(
       Type.Literal('trace'),
       Type.Literal('silent'),
     ]),
+    LOG_PRETTY: Type.Boolean(),
     BODY_LIMIT_BYTES: Type.Integer({ minimum: 1 }),
     RATE_LIMIT_MAX: Type.Integer({ minimum: 1 }),
     RATE_LIMIT_WINDOW: Type.String({ minLength: 1 }),
@@ -50,17 +53,30 @@ const EnvironmentSchema = Type.Object(
     AUTH_FORGOT_PASSWORD_RATE_LIMIT_WINDOW: Type.String({ minLength: 1 }),
     AUTH_VERIFY_OTP_RATE_LIMIT_MAX: Type.Integer({ minimum: 1 }),
     AUTH_VERIFY_OTP_RATE_LIMIT_WINDOW: Type.String({ minLength: 1 }),
+    AUTH_CHANGE_EMAIL_RATE_LIMIT_MAX: Type.Integer({ minimum: 1 }),
+    AUTH_CHANGE_EMAIL_RATE_LIMIT_WINDOW: Type.String({ minLength: 1 }),
     DOCS_ENABLED: Type.Boolean(),
     SUPABASE_URL: HttpUrl,
     SUPABASE_ANON_KEY: Type.String({ minLength: 1 }),
     SUPABASE_SERVICE_ROLE_KEY: Type.Optional(Type.String({ minLength: 1 })),
+    RESEND_API_KEY: Type.Optional(Type.String({ minLength: 1 })),
     SUPABASE_JWT_ISSUER: HttpUrl,
     SUPABASE_JWT_AUDIENCE: Type.String({ minLength: 1 }),
     MULTISET_API_KEY: Type.Optional(Type.String({ minLength: 1 })),
+    MULTISET_CLIENT_ID: Type.Optional(Type.String({ minLength: 1 })),
+    MULTISET_CLIENT_SECRET: Type.Optional(Type.String({ minLength: 1 })),
     MULTISET_API_BASE_URL: Type.Optional(HttpUrl),
     MAPBOX_ACCESS_TOKEN: Type.Optional(Type.String({ minLength: 1 })),
     MAPBOX_SEARCH_PROXIMITY: Type.Optional(Type.String({ minLength: 1 })),
     MAPBOX_SEARCH_BBOX: Type.Optional(Type.String({ minLength: 1 })),
+    ELBEE_PROVIDER: Type.Union([
+      Type.Literal('disabled'),
+      Type.Literal('anthropic'),
+    ]),
+    ANTHROPIC_API_KEY: Type.Optional(Type.String({ minLength: 1 })),
+    ELBEE_MODEL: Type.Optional(Type.String({ minLength: 1 })),
+    ELBEE_GLOBAL_DAILY_MICROS: Type.Integer({ minimum: 0 }),
+    ELBEE_USER_DAILY_MICROS: Type.Integer({ minimum: 0 }),
     CORS_ORIGINS: Type.Array(HttpUrl),
   },
   { additionalProperties: false },
@@ -165,17 +181,23 @@ function isValidMapboxBounds(
 export function parseEnv(input: RawEnvironment): Environment {
   const nodeEnv = input.NODE_ENV ?? 'development';
   const serviceRoleKey = optionalValue(input.SUPABASE_SERVICE_ROLE_KEY);
+  const resendApiKey = optionalValue(input.RESEND_API_KEY);
   const multisetApiKey = optionalValue(input.MULTISET_API_KEY);
+  const multisetClientId = optionalValue(input.MULTISET_CLIENT_ID);
+  const multisetClientSecret = optionalValue(input.MULTISET_CLIENT_SECRET);
   const multisetApiBaseUrl = optionalValue(input.MULTISET_API_BASE_URL);
   const mapboxAccessToken = optionalValue(input.MAPBOX_ACCESS_TOKEN);
   const mapboxSearchProximity = optionalValue(input.MAPBOX_SEARCH_PROXIMITY);
   const mapboxSearchBbox = optionalValue(input.MAPBOX_SEARCH_BBOX);
+  const anthropicApiKey = optionalValue(input.ANTHROPIC_API_KEY);
+  const elbeeModel = optionalValue(input.ELBEE_MODEL);
 
   const candidate = {
     NODE_ENV: nodeEnv,
     PORT: parseInteger(input.PORT, 3000),
     HOST: input.HOST ?? '0.0.0.0',
     LOG_LEVEL: input.LOG_LEVEL ?? 'info',
+    LOG_PRETTY: parseOptionalBoolean(input.LOG_PRETTY, nodeEnv === 'development'),
     BODY_LIMIT_BYTES: parseInteger(
       input.BODY_LIMIT_BYTES,
       DEFAULT_BODY_LIMIT_BYTES,
@@ -216,6 +238,13 @@ export function parseEnv(input: RawEnvironment): Environment {
     AUTH_VERIFY_OTP_RATE_LIMIT_WINDOW:
       input.AUTH_VERIFY_OTP_RATE_LIMIT_WINDOW ??
       DEFAULT_AUTH_VERIFY_OTP_RATE_LIMIT_WINDOW,
+    AUTH_CHANGE_EMAIL_RATE_LIMIT_MAX: parseInteger(
+      input.AUTH_CHANGE_EMAIL_RATE_LIMIT_MAX,
+      DEFAULT_AUTH_CHANGE_EMAIL_RATE_LIMIT_MAX,
+    ),
+    AUTH_CHANGE_EMAIL_RATE_LIMIT_WINDOW:
+      input.AUTH_CHANGE_EMAIL_RATE_LIMIT_WINDOW ??
+      DEFAULT_AUTH_CHANGE_EMAIL_RATE_LIMIT_WINDOW,
     DOCS_ENABLED: parseOptionalBoolean(
       input.DOCS_ENABLED,
       nodeEnv !== 'production',
@@ -231,9 +260,18 @@ export function parseEnv(input: RawEnvironment): Environment {
     ...(serviceRoleKey === undefined
       ? {}
       : { SUPABASE_SERVICE_ROLE_KEY: serviceRoleKey }),
+    ...(resendApiKey === undefined
+      ? {}
+      : { RESEND_API_KEY: resendApiKey }),
     ...(multisetApiKey === undefined
       ? {}
       : { MULTISET_API_KEY: multisetApiKey }),
+    ...(multisetClientId === undefined
+      ? {}
+      : { MULTISET_CLIENT_ID: multisetClientId }),
+    ...(multisetClientSecret === undefined
+      ? {}
+      : { MULTISET_CLIENT_SECRET: multisetClientSecret }),
     ...(multisetApiBaseUrl === undefined
       ? {}
       : { MULTISET_API_BASE_URL: multisetApiBaseUrl }),
@@ -246,6 +284,11 @@ export function parseEnv(input: RawEnvironment): Environment {
     ...(mapboxSearchBbox === undefined
       ? {}
       : { MAPBOX_SEARCH_BBOX: mapboxSearchBbox }),
+    ELBEE_PROVIDER: optionalValue(input.ELBEE_PROVIDER) ?? 'disabled',
+    ELBEE_GLOBAL_DAILY_MICROS: parseInteger(input.ELBEE_GLOBAL_DAILY_MICROS, 0),
+    ELBEE_USER_DAILY_MICROS: parseInteger(input.ELBEE_USER_DAILY_MICROS, 0),
+    ...(anthropicApiKey === undefined ? {} : { ANTHROPIC_API_KEY: anthropicApiKey }),
+    ...(elbeeModel === undefined ? {} : { ELBEE_MODEL: elbeeModel }),
   };
 
   try {
@@ -266,10 +309,13 @@ export function parseEnv(input: RawEnvironment): Environment {
       !isValidRateLimitWindow(parsed.AUTH_REFRESH_RATE_LIMIT_WINDOW) ||
       !isValidRateLimitWindow(parsed.AUTH_FORGOT_PASSWORD_RATE_LIMIT_WINDOW) ||
       !isValidRateLimitWindow(parsed.AUTH_VERIFY_OTP_RATE_LIMIT_WINDOW) ||
+      !isValidRateLimitWindow(parsed.AUTH_CHANGE_EMAIL_RATE_LIMIT_WINDOW) ||
       !isValidMapboxBounds(
         parsed.MAPBOX_SEARCH_PROXIMITY,
         parsed.MAPBOX_SEARCH_BBOX,
       ) ||
+      (parsed.ELBEE_GLOBAL_DAILY_MICROS > 0 &&
+        parsed.ELBEE_USER_DAILY_MICROS > parsed.ELBEE_GLOBAL_DAILY_MICROS) ||
       ([
         parsed.MAPBOX_ACCESS_TOKEN,
         parsed.MAPBOX_SEARCH_PROXIMITY,

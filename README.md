@@ -5,7 +5,8 @@
 NaviPet Backend is the TypeScript API for the NaviPet indoor/outdoor campus navigation
 application. It provides the trusted server boundary between the Flutter client
 and Supabase for authenticated user features such as profiles, class schedules,
-task progress, and future navigation data.
+and task progress. It also serves campus place data and supports
+[indoor navigation](#indoor-navigation-architecture).
 
 The service does not manage passwords or create a separate identity system.
 Supabase Auth owns user identity, while this backend validates access tokens,
@@ -54,11 +55,14 @@ SUPABASE_URL=https://<project-ref>.supabase.co
 SUPABASE_ANON_KEY=<publishable-or-anon-key>
 SUPABASE_JWT_ISSUER=https://<project-ref>.supabase.co/auth/v1
 SUPABASE_JWT_AUDIENCE=authenticated
+SUPABASE_SERVICE_ROLE_KEY=<server-only-service-role-key>
 ```
 
 The publishable key belongs in `SUPABASE_ANON_KEY`. `SUPABASE_SERVICE_ROLE_KEY`
-is required by the server's password-reset completion flow to revoke the used
-recovery session; never expose it to a client.
+is required by server-only administrative operations, including password-reset
+session revocation and profile avatar uploads. Copy it from Supabase Dashboard →
+Project Settings → API → the service-role secret. Never expose it to a client
+or commit it to source control.
 
 Start the development server:
 
@@ -66,7 +70,7 @@ Start the development server:
 npm run dev
 ```
 
-Open <http://127.0.0.1:3000/docs/> to view the available operations. Select an
+Open <http://127.0.0.1:3000/docs/> to view the available operations. Use **Download OpenAPI JSON** to save the two-space-formatted specification; the download is also available at `/docs/openapi.json`. Select an
 operation, choose **Try it out**, enter any required parameters, and choose
 **Execute**.
 
@@ -106,9 +110,161 @@ Ordinary API routes require `standard`, while only `POST /auth/reset-password`
 accepts `recovery`. The server rejects refresh for non-standard sessions and
 revokes the recovery session after a successful password change.
 
+After `POST /auth/verify-otp` successfully verifies an `email_change` code, the
+backend sends a plain receipt to the new address through Resend. Set the
+server-only `RESEND_API_KEY` in Render to enable delivery, and ensure
+`noreply@navipet.me` is an approved Resend sender. The receipt contains no
+verification link; the existing six-digit Supabase email completes the change.
+If receipt delivery fails or the key is absent, the route logs the problem and
+still returns the new session because the verification code has been consumed.
+
+`POST /auth/register` requires `role`: `student` or `professor`. The backend
+passes it to Supabase as sign-up metadata, and the `handle_new_user` trigger
+copies it to `profiles.role` (any other value is stored as `null`). Role is
+self-declared and can be changed later with `PATCH /profiles/me`, so never use
+it for authorization.
+
 Missing, malformed, expired, or otherwise invalid credentials return a generic
 `401 Authentication required` response. The backend never accepts a user ID
 from request data as proof of identity.
+
+## Indoor navigation architecture
+
+Indoor navigation spans three codebases. This repository is only the data and
+credential backend; the Flutter app hands off to a Unity AR runtime that
+localizes and guides with MultiSet. This section describes the merged code on
+each side's default branch at the time of writing (backend `main`; Flutter and
+Unity `origin/main`).
+
+### Responsibilities
+
+| Part | Owns | Does not do |
+| --- | --- | --- |
+| Backend (this repo) | Room destinations, active door poses (`vec_destination_points`), optional per-room Wi-Fi fingerprints, and the MultiSet token exchange. | Route planning, localization, or receiving camera frames. |
+| Flutter app | Search and place detail, the handoff request to Unity, floor confirmation and barometer evidence, token fetch. | Convert coordinates; it passes MapSet-frame poses through unchanged. |
+| Unity AR runtime | MultiSet localization (the SDK calls MultiSet directly), the on-device route and guidance HUD. | Call this backend itself; the token arrives in the Flutter request. |
+
+### Data flow
+
+All three API calls require a Supabase bearer session. Autocomplete and place
+detail can return VEC rooms without `SUPABASE_SERVICE_ROLE_KEY`, but their
+indoor fields require that server-side key.
+
+1. Flutter searches campus places (`GET /autocomplete`). A VEC room's
+   `navigation.indoorDestinationId` comes from its active door point when one
+   is available.
+2. Flutter opens `GET /places/:placeId`. When the room has an active door with a
+   heading, `place.indoor` contains the door pose in the MapSet frame. See
+   [Swagger UI](#local-api-testing-with-swagger-ui) for the response schema. If
+   the active door lacks a heading, the backend omits `place.indoor` and logs
+   the omission.
+3. Flutter continues with indoor navigation only if place detail returns
+   `place.indoor`. It then calls `POST /indoor/ar-token` (see
+   [Indoor AR token exchange](#indoor-ar-token-exchange)) and starts the Unity
+   activity with the door pose, the token, and optional floor evidence.
+4. After the handoff, Unity localizes against the MapSet with that token and
+   routes to the door pose. Backend, Flutter, and Unity all use one coordinate
+   frame, so nothing converts between them.
+
+### Backend routing boundary
+
+The backend supplies the destination pose. Unity computes indoor routes on the
+device and reports `STEP_FREE_UNVERIFIED` when a step-free route is requested.
+
+### Unity and MultiSet localization boundary
+
+- MultiSet localizes the phone camera against the MapSet. This happens inside
+  Unity through the MultiSet SDK; the backend never sees camera frames or
+  localization results.
+- The backend issues the short-lived token through the
+  [Indoor AR token exchange](#indoor-ar-token-exchange), which covers credential
+  scope and setup.
+- The door poses stored here must stay in the MapSet frame that MultiSet
+  returns, or Unity's guidance will be offset. The backend does not verify this;
+  the import scripts check shape, not geometry.
+
+### Wi-Fi fingerprints (experimental)
+
+`campus_destinations.wifi_fingerprints` (room rows only, JSON array) holds
+survey scans loaded by the [Wi-Fi survey importer](scripts/import-wifi-survey.mjs).
+`GET /buildings/:buildingCode/wifi-fingerprints` returns
+`{ schemaVersion, building, coordinateFrame, fingerprints }` for a building's
+active rooms. Notes:
+
+- The route does **not** require a bearer token and reads through the
+  service-role client. It sends `Cache-Control: private, max-age=300`. Treat the
+  stored scans, which include access-point BSSIDs, as publicly readable.
+- Without the service-role key it returns 503.
+- The review found no call to this endpoint in Flutter `main`, so client
+  consumption remains unverified.
+
+### Not verified
+
+- End-to-end indoor navigation on a phone against production data was not run
+  for this section; the descriptions come from reading code.
+- Whether production database rows match the repository migrations.
+
+## Indoor door import (VEC)
+
+`public.vec_destination_points` stores VEC room door positions in the MultiSet
+MapSet frame (`MSET_XTBY7AM7ZK77`, origin = `Floor 1 2` map root, left-handed,
++Y up, metres). The [floor-three migration](supabase/migrations/20261117205322_add_vec_floor3_points.sql)
+adds the floor-three rooms and doors alongside the existing lower-floor data.
+The [floors four and five migration](supabase/migrations/20261126120000_add_vec_floor45_points.sql)
+adds those rooms and doors and moves the VEC330 and VEC331 doors to their
+confirmed positions. This rollout is complete once you apply the migration and
+verify its original snapshot with the
+[read-only SQL checks](supabase/tests/vec_floor45_checks.sql).
+A follow-up import is optional.
+
+There is no automated rollback.
+
+The points table holds doors only. VECelev5A and VECelev5B belong to floor 5.
+Correct their `floor_4` labels in
+[NaviPetUnity's `vec_floors12345.json`](https://github.com/navipet-senior-project/NaviPetUnity/blob/c14d82d/Assets/IndoorNavigation/Data/vec_floors12345.json).
+
+For a later import, supply a complete Unity export in the MultiSet MapSet frame
+using [contract v2](scripts/lib/vec-points-import.ts). Include the doors for floors 1–5.
+Exports covering only floors 1–2 or 1–3 are stale for the expanded MapSet.
+Preserve the stored floor 1–3 door poses, including measured floor-3 Y `6.04`
+and the confirmed X/Z positions for VEC330 (`19.1224`, `20.6953`) and VEC331
+(`22.0127`, `20.4243`).
+
+```bash
+npm run vec-points:dry-run -- --file="/path/to/complete-vec-mapset-export.json"
+```
+
+Contract v2 uses one `exportedAt` timestamp for every door. The importer
+reports timestamp-only differences as updates, so a pose-identical export can
+still list floor 1–3 updates. The dry-run lists updated door keys. Compare each
+listed floor 1–3 door with its stored row and confirm that only the timestamp
+differs. The poses must match,
+including floor-3 Y `6.04` and the confirmed VEC330 and VEC331 X/Z positions
+above. Stop if you cannot confirm this or if the dry-run proposes any floor
+1–3 insert or deactivation. Resolve the discrepancy and rerun the dry-run
+before applying.
+
+```bash
+npm run vec-points:apply -- --file="/path/to/complete-vec-mapset-export.json"
+```
+
+The rollout SQL checks expect the original floor 4–5 export timestamp. A
+later import that refreshes it requires separate verification of the imported
+state.
+
+Without `--file`, both commands look for a local export at `data/vec-points.json`.
+
+The dry-run prints planned inserts, updates, deactivations, unmatched doors
+(no active VEC room row) and floor mismatches. Both commands require a matched
+door for every active VEC room with a stored door in the MapSet, including rooms
+whose stored doors are inactive. They reject multiple matched doors for any
+room. If missing coverage blocks the plan, the error includes any floor
+mismatches. Apply also rejects floor mismatches shown in the dry-run. It sets
+`active = false` on doors in the same MapSet whose version differs from the
+export or whose key is omitted from the matched doors.
+
+See [Data flow](#data-flow) for how the API uses active door points.
+Do not set `multiset_destination_id` for VEC rooms in `data/csulb-campus-places.csv`.
 
 ## Supabase security
 
@@ -118,9 +274,8 @@ The Supabase integration separates capabilities by trust level:
   and token-claim verification.
 - A user-scoped client forwards the verified access token to Supabase so
   database operations execute as that user and remain subject to RLS.
-- The optional admin client uses the service-role key only for explicit
-  server-side administrative work. It is not used for normal user requests or
-  token verification.
+- The optional admin client uses the service-role key for explicit server-side
+  operations, including indoor door lookups.
 
 Supabase Auth stores credentials. Application tables reference
 `auth.users` by UUID and store only application-owned data. RLS policies in
@@ -132,3 +287,62 @@ The service-role key must remain server-only and must never be included in the
 Flutter application, committed to source control, or exposed to clients.
 Sensitive request headers and configured secrets are redacted from backend
 logs.
+
+## Elbee campus assistant
+
+`POST /elbee/ask` answers a CSULB building, room, next-class, or parking-rules question for the verified user. Cards carry a campus `placeId` and no coordinates. The client taps a card and uses the existing navigation flow. This route does not start navigation, write the schedule, or fetch arbitrary URLs.
+
+The live model stays off unless every one of these is set on the server: `ELBEE_PROVIDER=anthropic`, `ANTHROPIC_API_KEY`, `ELBEE_MODEL` (`claude-haiku-5-5` or `claude-sonnet-5-5`), `ELBEE_GLOBAL_DAILY_MICROS` and `ELBEE_USER_DAILY_MICROS` (user cap at or below the global cap), `SUPABASE_SERVICE_ROLE_KEY`, and the migration `supabase/migrations/20261110080000_elbee_budget.sql` applied to that project. This repository does not apply that migration and does not spend API credit. Missing any item keeps `provider` at `disabled` and answers from campus search. A configured key alone does not promise a later call is free.
+
+Each provider call reserves its worst-case price (published global token prices times 1.1) against the Los Angeles daily caps before the call. Question text, schedule rows, token counts, and precise location are not written to logs. Budget reservations store no assistant response or schedule content. If a reservation cannot be finalized, it stays pending, consumes that day's cap, and its request ID remains unavailable; there is no automatic recovery. Parking copy is dated 2026-11-10, source-cited, and not permission to park. Contradictory official lists are not merged. There is no indoor route graph and no step-free route.
+
+The key stays in the server environment. Do not put it in the client, logs, or this repository.
+
+## Indoor AR token exchange
+
+`POST /indoor/ar-token` requires the same standard Supabase bearer session as
+campus routes. It takes no body and returns only `{ token, expiresOn }`, with
+`expiresOn` an ISO 8601 timestamp and `Cache-Control: no-store`. Swagger documents
+this contract; Flutter must refresh its OpenAPI snapshot in its separate PR.
+
+Set **MULTISET_CLIENT_ID** and **MULTISET_CLIENT_SECRET** on the backend (Render).
+Use credentials with only the **Query** scope: the token inherits their scope.
+Never ship either credential in Flutter, Unity, or an APK. The legacy
+`MULTISET_API_KEY` and `MULTISET_API_BASE_URL` slots are unused by this endpoint;
+exchanges use the fixed HTTPS MultiSet endpoint and reject redirects.
+
+Without either credential, the endpoint returns HTTP 503 with
+`error.code = INDOOR_AR_UNAVAILABLE`. Upstream failures return HTTP 502 using the
+standard safe error envelope. Requests are limited to five per verified user per
+minute. The service reuses a process-local token while more than five minutes
+remain and shares concurrent exchanges. Restarts and multiple replicas each need
+their own token; this is not a durable lifetime quota counter. Failed exchanges
+are not retried automatically.
+
+MultiSet documents a 30-minute lifetime and Query permission for localization:
+[credentials](https://docs.multiset.ai/fundamentals/credentials) and
+[authentication](https://docs.multiset.ai/fundamentals/rest-api-docs/authentication).
+Its [CORS guide](https://docs.multiset.ai/fundamentals/credentials/configuring-allowed-domains-cors)
+describes browser origins, without specifying rejection of native requests that
+have no Origin header. Verify this on a phone during Unity integration. Token
+renewal during an active Unity session remains a separate integration task.
+
+## Pet gems and costumes
+
+All endpoints require a standard `Authorization: Bearer <access-token>` session.
+Gems use the existing points wallet, kept in sync with `profiles.gems` (the larger value wins on migration; clients cannot write `profiles.gems` directly). The user is derived from the token.
+
+- `GET /pet/gems` returns `balance`, `equippedOutfit` (or `null`), and `ownedOutfits`.
+- `GET /pet/costumes` returns `costumes`, each with `id`, `name`, `price`, `assetReference`, and `owned`. The catalogue is seeded with the four legacy outfits (`csulb_tee`, `grad_cap`, `shades`, `beach_hat`); the owner loads further costumes later.
+- `POST /pet/costumes/buy` accepts `{ "outfitId": "...", "equip": true }`. `equip` is optional and defaults to `false`. Price comes from the catalogue. A repeated purchase is successful without another charge; `equip: true` equips in the same transaction. The response contains `balance` and `equippedOutfit`.
+- `POST /pet/costumes/equip` accepts `{ "outfitId": "..." }` for an owned outfit and returns `balance` and `equippedOutfit`.
+
+A purchase with insufficient gems returns HTTP 409, error code `INSUFFICIENT_GEMS`, and `error.shortfall` with the number of additional gems needed. Unknown costumes and attempts to equip unowned outfits return 404. Apply the migration before using these endpoints; costume assets and catalogue seeding are separate follow-ups. The legacy `buy_outfit` RPC also uses the catalogue, which keeps the original four outfits and prices.
+
+### Daily login reward
+
+`POST /pet/rewards/daily-login` takes no body and returns `{ "balance": <int>, "earned": <int> }`. The first call of each America/Los_Angeles day earns 5 gems (`earned: 5`); a repeat call that day, or a call when the shared daily cap has no room, returns the current balance with `earned: 0` and writes nothing. Daily login and class-task rewards share one 50-gem cap per Los Angeles day (the cap in `claim_daily_task` now counts both), so a login can use gems that class tasks would otherwise earn. Apply `supabase/migrations/20261116000000_daily_login_reward.sql` first; `supabase/tests/daily_login_checks.sql` is a disposable-database check.
+
+### Navigation rewards (disabled)
+
+`POST /pet/rewards/navigation/start` (`{ destinationId, latitude, longitude }`) and `POST /pet/rewards/navigation/finish` (`{ tripId, latitude, longitude }`) require the standard bearer session and validate their bodies (latitude -90..90, longitude -180..180, unknown fields rejected), then always return HTTP 501 with `error.code = NAVIGATION_REWARD_UNAVAILABLE`. They issue no `tripId`, store nothing, never log coordinates, never call the database, and never credit gems. Reason: the proposed 20-gem completed-navigation reward (under the same shared 50-gem Los Angeles day cap) cannot be paid safely yet, because arrival verification, radius and check-in rules are deliberately deferred and coordinates sent by the client cannot prove arrival. Flutter treats the failed `start` as "no trip" and never calls `finish`. Enabling payout needs an approved arrival rule, a trip table, and a reward RPC; no client-controlled bypass exists meanwhile. The Flutter PR is untouched.

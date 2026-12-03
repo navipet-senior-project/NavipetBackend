@@ -15,7 +15,47 @@ import type {
   CampusPlacesGateway,
   PublicCampusResult,
 } from '../modules/campus/campus.types.js';
+import {
+  ACCESSIBILITY_COLUMNS,
+  patchToRow,
+  rowToPreferences,
+  type AccessibilityPreferencesRow,
+} from '../modules/accessibility/accessibility.mapping.js';
+import type { AccessibilityGateway } from '../modules/accessibility/accessibility.types.js';
 import { attachIndoorDestinationIds } from '../modules/campus/campus.service.js';
+import { mapClassRow } from '../modules/classes/classes.service.js';
+import type {
+  ClassRecord,
+  ClassesGateway,
+} from '../modules/classes/classes.types.js';
+import {
+  isOwnAvatarPath,
+  resolveAvatarPath,
+  uploadedAvatarPath,
+} from '../modules/profiles/profiles.avatar.js';
+import {
+  AVATAR_BUCKET,
+  AVATAR_SIGNED_URL_TTL_SECONDS,
+  ORPHAN_AVATAR_GRACE_PERIOD_MILLISECONDS,
+} from '../modules/profiles/profiles.types.js';
+import type {
+  ProfileRecord,
+  ProfileRole,
+  UpdateProfileInput,
+} from '../modules/profiles/profiles.types.js';
+
+export const indoorDoorColumns = 'point_key,map_code,frame,floor,x,y,z,heading_deg';
+
+interface IndoorDoorRow {
+  point_key: string;
+  map_code: string;
+  frame: 'multiset-mapset';
+  floor: string;
+  x: number;
+  y: number;
+  z: number;
+  heading_deg: number | null;
+}
 
 const noSession = {
   auth: {
@@ -45,6 +85,7 @@ export interface SignUpCredentials {
   password: string;
   firstName: string;
   lastName: string;
+  role: ProfileRole;
 }
 
 export interface LoginTokens {
@@ -99,7 +140,7 @@ export interface RecoveryIntentGateway {
   createRecoveryIntent(userId: string): Promise<void>;
 }
 
-export type OtpType = 'recovery' | 'register';
+export type OtpType = 'recovery' | 'register' | 'email_change';
 
 export interface VerifyOtpResult {
   tokens: LoginTokens;
@@ -111,6 +152,10 @@ export interface OtpVerificationGateway {
 
 export interface PasswordUpdateGateway {
   updatePassword(accessToken: string, newPassword: string): Promise<void>;
+}
+
+export interface EmailChangeGateway {
+  requestEmailChange(accessToken: string, email: string): Promise<void>;
 }
 
 export type SignOutScope = 'local' | 'global';
@@ -134,6 +179,16 @@ export interface UserEmailLookupGateway {
   findUserIdByEmail(email: string): Promise<string | null>;
 }
 
+export interface ProfileGateway {
+  getProfileByUserId(accessToken: string): Promise<ProfileRecord | null>;
+  updateProfile(
+    accessToken: string,
+    userId: string,
+    input: UpdateProfileInput,
+  ): Promise<ProfileRecord | null>;
+  cleanupOrphanedProfileAvatars(): Promise<number>;
+}
+
 export interface RecentSearch {
   place: PublicCampusResult;
   searchedAt: string;
@@ -153,12 +208,16 @@ export interface SupabaseResources
     SessionRevocationGateway,
     UserLookupGateway,
     UserEmailLookupGateway,
+    ProfileGateway,
     PasswordResetRequestGateway,
     RecoveryIntentGateway,
     OtpVerificationGateway,
     PasswordUpdateGateway,
+    EmailChangeGateway,
     CampusPlacesGateway,
-    RecentSearchGateway {
+    RecentSearchGateway,
+    ClassesGateway,
+    AccessibilityGateway {
   publicClient: SupabaseClient;
   adminClient: SupabaseClient | null;
   forAccessToken(accessToken: string): SupabaseClient;
@@ -194,6 +253,7 @@ export function createSupabaseResources(config: Environment): SupabaseResources 
     longitude: number | null;
     outdoor_destination_latitude: number | null;
     outdoor_destination_longitude: number | null;
+    arrival_radius_meters: number | null;
     source: string;
     metadata: Record<string, unknown>;
     active?: boolean;
@@ -201,10 +261,56 @@ export function createSupabaseResources(config: Environment): SupabaseResources 
     rank?: number;
   }
 
+  // The avatars bucket is backend-managed: it grants `authenticated` no
+  // storage.objects policies, because the Flutter client ships the anon key
+  // and must not be able to write around the size and type checks in the
+  // upload route. Every avatar object operation therefore uses the service
+  // role, always on a path built from the verified user id.
+  function avatarStorage() {
+    if (adminClient === null) {
+      throw new AppError({
+        code: ErrorCode.UPSTREAM_ERROR,
+        statusCode: 503,
+        message: 'Avatar storage unavailable',
+      });
+    }
+    return adminClient.storage.from(AVATAR_BUCKET);
+  }
+
+  async function removeAvatarPathBestEffort(path: string): Promise<void> {
+    try {
+      await avatarStorage().remove([path]);
+    } catch {
+      // The scheduled orphan reconciliation job is the fallback.
+    }
+  }
+
+  async function signAvatar(path: string): Promise<string> {
+    const { data, error } = await avatarStorage().createSignedUrl(
+      path,
+      AVATAR_SIGNED_URL_TTL_SECONDS,
+    );
+    if (error !== null) throw error;
+    return data.signedUrl;
+  }
+
+  // A profile read must not fail because its avatar cannot be signed (no
+  // service role, missing object); the client shows a placeholder instead.
+  async function profileAvatarUrl(
+    userId: string,
+    storedPath: string | null,
+  ): Promise<string | null> {
+    try {
+      return await signAvatar(resolveAvatarPath(userId, storedPath));
+    } catch {
+      return null;
+    }
+  }
+
   const campusColumns =
     'id,type,name,code,parent_destination_id,building_code,room_number,' +
     'floor_number,latitude,longitude,outdoor_destination_latitude,' +
-    'outdoor_destination_longitude,source,metadata,active,searchable,' +
+    'outdoor_destination_longitude,arrival_radius_meters,source,metadata,active,searchable,' +
     'destination_aliases(alias)';
 
   function mapCampusDestination(
@@ -227,6 +333,7 @@ export function createSupabaseResources(config: Environment): SupabaseResources 
       longitude: row.longitude,
       outdoorDestinationLatitude: row.outdoor_destination_latitude,
       outdoorDestinationLongitude: row.outdoor_destination_longitude,
+      arrivalRadiusMeters: row.arrival_radius_meters,
       source: row.source,
       active: row.active ?? true,
       searchable: row.searchable ?? true,
@@ -240,25 +347,42 @@ export function createSupabaseResources(config: Environment): SupabaseResources 
     destinations: CampusDestinationRecord[],
   ): Promise<CampusDestinationRecord[]> {
     if (adminClient === null || destinations.length === 0) return destinations;
-    const response = (await adminClient
-      .from('destination_provider_refs')
-      .select('destination_id,external_id')
-      .eq('provider', 'multiset')
-      .in(
-        'destination_id',
-        destinations.map((destination) => destination.id),
-      )) as unknown as {
-      data: Array<{ destination_id: string; external_id: string }> | null;
-      error: Error | null;
-    };
-    if (response.error !== null) throw response.error;
-    return attachIndoorDestinationIds(
-      destinations,
-      (response.data ?? []).map((reference) => ({
+    const destinationIds = destinations.map((destination) => destination.id);
+    const [refsResponse, doorsResponse] = (await Promise.all([
+      adminClient
+        .from('destination_provider_refs')
+        .select('destination_id,external_id')
+        .eq('provider', 'multiset')
+        .in('destination_id', destinationIds),
+      adminClient
+        .from('vec_destination_points')
+        .select('destination_id,point_key')
+        .eq('active', true)
+        .in('destination_id', destinationIds),
+    ])) as unknown as [
+      {
+        data: Array<{ destination_id: string; external_id: string }> | null;
+        error: Error | null;
+      },
+      {
+        data: Array<{ destination_id: string; point_key: string }> | null;
+        error: Error | null;
+      },
+    ];
+    if (refsResponse.error !== null) throw refsResponse.error;
+    if (doorsResponse.error !== null) throw doorsResponse.error;
+    // Door points go last so they win: their destination_id is a foreign key,
+    // while a provider ref only names the door key as text.
+    return attachIndoorDestinationIds(destinations, [
+      ...(refsResponse.data ?? []).map((reference) => ({
         destinationId: reference.destination_id,
         externalId: reference.external_id,
       })),
-    );
+      ...(doorsResponse.data ?? []).map((door) => ({
+        destinationId: door.destination_id,
+        externalId: door.point_key,
+      })),
+    ]);
   }
 
   function forAccessToken(accessToken: string) {
@@ -321,6 +445,283 @@ export function createSupabaseResources(config: Environment): SupabaseResources 
         .delete()
         .gte('searched_at', '0001-01-01T00:00:00.000Z');
       if (error !== null) throw error;
+    },
+    async getAccessibilityPreferences(accessToken) {
+      const { data, error } = await forAccessToken(accessToken)
+        .from('accessibility_preferences')
+        .select(ACCESSIBILITY_COLUMNS)
+        .limit(1);
+      if (error !== null) throw error;
+      const row = (data as AccessibilityPreferencesRow[])[0];
+      return row === undefined ? null : rowToPreferences(row);
+    },
+    async updateAccessibilityPreferences(accessToken, userId, patch) {
+      const { data, error } = await forAccessToken(accessToken)
+        .from('accessibility_preferences')
+        .upsert({ user_id: userId, ...patchToRow(patch) }, { onConflict: 'user_id' })
+        .select(ACCESSIBILITY_COLUMNS);
+      if (error !== null) throw error;
+      const row = (data as AccessibilityPreferencesRow[])[0];
+      if (row === undefined) {
+        throw new Error('Accessibility preference upsert returned no row.');
+      }
+      return rowToPreferences(row);
+    },
+    async getProfileByUserId(accessToken): Promise<ProfileRecord | null> {
+      const { data, error } = await forAccessToken(accessToken)
+        .from('profiles')
+        .select('id,display_name,email,role,avatar_path')
+        .maybeSingle();
+      if (error !== null) throw error;
+      if (data === null) return null;
+      return {
+        displayName: data.display_name as string,
+        email: data.email as string | null,
+        role: data.role as ProfileRecord['role'],
+        avatarUrl: await profileAvatarUrl(
+          data.id as string,
+          data.avatar_path as string | null,
+        ),
+      };
+    },
+    async updateProfile(accessToken, userId, input): Promise<ProfileRecord | null> {
+      const client = forAccessToken(accessToken);
+      let newAvatarPath: string | undefined;
+      let previousAvatarPath: string | null = null;
+      if (input.avatar !== undefined) {
+        const current = await client
+          .from('profiles')
+          .select('avatar_path')
+          .eq('id', userId)
+          .maybeSingle();
+        if (current.error !== null) throw current.error;
+        if (current.data === null) return null;
+        previousAvatarPath = current.data.avatar_path as string | null;
+
+        const storage = avatarStorage();
+        newAvatarPath = uploadedAvatarPath(userId);
+        let uploadError: Error | null;
+        try {
+          ({ error: uploadError } = await storage.upload(
+            newAvatarPath,
+            input.avatar.data,
+            { contentType: input.avatar.contentType, upsert: false },
+          ));
+        } catch (cause) {
+          await removeAvatarPathBestEffort(newAvatarPath);
+          throw cause;
+        }
+        if (uploadError !== null) {
+          // Storage may have accepted an upload even if its response was lost.
+          // Best-effort compensation keeps such ambiguous failures bounded.
+          await removeAvatarPathBestEffort(newAvatarPath);
+          throw uploadError;
+        }
+      }
+      const values = {
+        ...(input.displayName === undefined ? {} : { display_name: input.displayName }),
+        ...(input.role === undefined ? {} : { role: input.role }),
+        ...(newAvatarPath === undefined ? {} : { avatar_path: newAvatarPath }),
+      };
+      let data: {
+        display_name: string;
+        email: string | null;
+        role: ProfileRole | null;
+        avatar_path: string | null;
+      } | null;
+      let error: Error | null;
+      try {
+        ({ data, error } = await client
+          .from('profiles')
+          .update(values)
+          .eq('id', userId)
+          .select('display_name,email,role,avatar_path')
+          .maybeSingle());
+      } catch (cause) {
+        if (newAvatarPath !== undefined) await removeAvatarPathBestEffort(newAvatarPath);
+        throw cause;
+      }
+      if (newAvatarPath !== undefined) {
+        if (error !== null || data === null) {
+          // The profile did not commit. Remove the just-uploaded object so the
+          // client can retry with its in-session copy of the file.
+          await removeAvatarPathBestEffort(newAvatarPath);
+        } else if (
+          previousAvatarPath !== null &&
+          previousAvatarPath !== newAvatarPath &&
+          isOwnAvatarPath(userId, previousAvatarPath)
+        ) {
+          // The profile already points at the new object. Failure to remove the
+          // old one is harmless; the orphan reconciliation job will retry.
+          await removeAvatarPathBestEffort(previousAvatarPath);
+        }
+      }
+      if (error !== null) throw error;
+      if (data === null) return null;
+      return {
+        displayName: data.display_name,
+        email: data.email,
+        role: data.role,
+        avatarUrl: await profileAvatarUrl(userId, data.avatar_path),
+      };
+    },
+    async cleanupOrphanedProfileAvatars() {
+      if (adminClient === null) return 0;
+      const storage = adminClient.storage.from(AVATAR_BUCKET);
+      const cutoff = Date.now() - ORPHAN_AVATAR_GRACE_PERIOD_MILLISECONDS;
+      const profiles: Array<{ avatar_path: string | null }> = [];
+      for (let offset = 0; ; offset += 1_000) {
+        const { data, error } = await adminClient
+          .from('profiles')
+          .select('avatar_path')
+          .range(offset, offset + 999);
+        if (error !== null) throw error;
+        const rows = data;
+        profiles.push(...rows);
+        if (rows.length < 1_000) break;
+      }
+      const referencedPaths = new Set(
+        profiles
+          .map((profile) => profile.avatar_path)
+          .filter((path): path is string => path !== null),
+      );
+
+      const candidates = new Set<string>();
+      const collectOrphans = async (folder: string, pathPrefix: string): Promise<void> => {
+        for (let offset = 0; ; offset += 1_000) {
+          const { data, error } = await storage.list(folder, {
+            limit: 1_000,
+            offset,
+          });
+          if (error !== null) throw error;
+          const entries = data;
+          for (const entry of entries) {
+            const timestamp = entry.created_at ?? entry.updated_at;
+            const path = typeof entry.name === 'string'
+              ? `${pathPrefix}/${entry.name}`
+              : null;
+            if (
+              path !== null &&
+              entry.id !== null &&
+              !referencedPaths.has(path) &&
+              typeof timestamp === 'string' &&
+              Date.parse(timestamp) < cutoff
+            ) {
+              candidates.add(path);
+            }
+          }
+          if (entries.length < 1_000) break;
+        }
+      };
+
+      const uploadsUsers: NonNullable<Awaited<ReturnType<typeof storage.list>>['data']> = [];
+      for (let offset = 0; ; offset += 1_000) {
+        const { data, error } = await storage.list('uploads', { limit: 1_000, offset });
+        if (error !== null) throw error;
+        const entries = data;
+        uploadsUsers.push(...entries);
+        if (entries.length < 1_000) break;
+      }
+      for (const entry of uploadsUsers) {
+        if (
+          typeof entry.name === 'string' &&
+          /^[0-9a-f-]{36}$/i.test(entry.name) &&
+          entry.id === null
+        ) {
+          await collectOrphans(`uploads/${entry.name}`, `uploads/${entry.name}`);
+        }
+      }
+
+      // Sweep legacy saved-avatar paths too, so a failed best-effort deletion
+      // during migration can still be recovered by this second layer.
+      const rootEntries: NonNullable<Awaited<ReturnType<typeof storage.list>>['data']> = [];
+      for (let offset = 0; ; offset += 1_000) {
+        const { data, error } = await storage.list('', { limit: 1_000, offset });
+        if (error !== null) throw error;
+        const entries = data;
+        rootEntries.push(...entries);
+        if (entries.length < 1_000) break;
+      }
+      for (const entry of rootEntries) {
+        if (
+          typeof entry.name === 'string' &&
+          /^[0-9a-f-]{36}$/i.test(entry.name) &&
+          entry.id === null
+        ) {
+          await collectOrphans(entry.name, entry.name);
+          await collectOrphans(`${entry.name}/avatars`, `${entry.name}/avatars`);
+          await collectOrphans(`${entry.name}/pending`, `${entry.name}/pending`);
+        }
+      }
+
+      if (candidates.size === 0) return 0;
+      const paths = [...candidates];
+      for (let offset = 0; offset < paths.length; offset += 1_000) {
+        const { error: removeError } = await storage.remove(paths.slice(offset, offset + 1_000));
+        if (removeError !== null) throw removeError;
+      }
+      return paths.length;
+    },
+    async listClasses(accessToken): Promise<ClassRecord[]> {
+      const { data, error } = await forAccessToken(accessToken)
+        .from('classes')
+        .select('id,course_code,course_name,building,room,weekdays,start_time,end_time,is_online,latitude,longitude,created_at,updated_at')
+        .order('created_at', { ascending: true });
+      if (error !== null) throw error;
+      return data.map(mapClassRow);
+    },
+    async createClass(accessToken, userId, input): Promise<ClassRecord> {
+      const { data, error } = await forAccessToken(accessToken)
+        .from('classes')
+        .insert({
+          user_id: userId,
+          course_code: input.courseCode,
+          course_name: input.courseName,
+          building: input.building,
+          room: input.room ?? '',
+          weekdays: input.weekdays,
+          start_time: input.startTime,
+          end_time: input.endTime,
+          is_online: input.isOnline ?? false,
+          latitude: input.latitude,
+          longitude: input.longitude,
+        })
+        .select('id,course_code,course_name,building,room,weekdays,start_time,end_time,is_online,latitude,longitude,created_at,updated_at')
+        .single();
+      if (error !== null) throw error;
+      return mapClassRow(data);
+    },
+    async updateClass(accessToken, classId, input): Promise<ClassRecord | null> {
+      const values: Record<string, unknown> = {};
+      if (input.courseCode !== undefined) values.course_code = input.courseCode;
+      if (input.courseName !== undefined) values.course_name = input.courseName;
+      if (input.building !== undefined) values.building = input.building;
+      if (input.room !== undefined) values.room = input.room;
+      if (input.weekdays !== undefined) values.weekdays = input.weekdays;
+      if (input.startTime !== undefined) values.start_time = input.startTime;
+      if (input.endTime !== undefined) values.end_time = input.endTime;
+      if (input.isOnline !== undefined) values.is_online = input.isOnline;
+      if (input.latitude !== undefined) values.latitude = input.latitude;
+      if (input.longitude !== undefined) values.longitude = input.longitude;
+      if (Object.keys(values).length === 0) return null;
+      const { data, error } = await forAccessToken(accessToken)
+        .from('classes')
+        .update(values)
+        .eq('id', classId)
+        .select('id,course_code,course_name,building,room,weekdays,start_time,end_time,is_online,latitude,longitude,created_at,updated_at')
+        .maybeSingle();
+      if (error !== null) throw error;
+      return data === null ? null : mapClassRow(data);
+    },
+    async deleteClass(accessToken, classId): Promise<boolean> {
+      const { data, error } = await forAccessToken(accessToken)
+        .from('classes')
+        .delete()
+        .eq('id', classId)
+        .select('id')
+        .maybeSingle();
+      if (error !== null) throw error;
+      return data !== null;
     },
     async searchDestinations(query, limit) {
       const response = (await publicClient.rpc(
@@ -406,6 +807,30 @@ export function createSupabaseResources(config: Environment): SupabaseResources 
       ]);
       return place ?? null;
     },
+    async findIndoorDoorPoint(destinationId) {
+      if (adminClient === null) return null;
+      // At most one row: vec_destination_points has a unique index on
+      // destination_id where active.
+      const { data, error } = (await adminClient
+        .from('vec_destination_points')
+        .select(indoorDoorColumns)
+        .eq('destination_id', destinationId)
+        .eq('active', true)
+        .limit(1)) as unknown as { data: IndoorDoorRow[] | null; error: Error | null };
+      if (error !== null) throw error;
+      const [row] = data ?? [];
+      if (row === undefined) return null;
+      return {
+        doorKey: row.point_key,
+        mapCode: row.map_code,
+        frame: row.frame,
+        floor: row.floor,
+        x: row.x,
+        y: row.y,
+        z: row.z,
+        headingDeg: row.heading_deg,
+      };
+    },
     async findBuildingByCode(code) {
       const { data, error } = await publicClient
         .from('campus_destinations')
@@ -425,7 +850,7 @@ export function createSupabaseResources(config: Environment): SupabaseResources 
     async searchBuildingRooms(buildingId, query, limit) {
       const buildingResponse = (await publicClient
         .from('campus_destinations')
-        .select('name')
+        .select('name,arrival_radius_meters')
         .eq('id', buildingId)
         .eq('type', 'building')
         .eq('active', true)
@@ -516,6 +941,7 @@ export function createSupabaseResources(config: Environment): SupabaseResources 
             first_name: credentials.firstName,
             last_name: credentials.lastName,
             display_name: `${credentials.firstName} ${credentials.lastName}`,
+            role: credentials.role,
           },
         },
       });
@@ -610,9 +1036,48 @@ export function createSupabaseResources(config: Environment): SupabaseResources 
       );
       if (error !== null) throw error;
     },
+    async requestEmailChange(accessToken, email) {
+      const response = await fetch(
+        new URL('/auth/v1/user', config.SUPABASE_URL).toString(),
+        {
+          method: 'PUT',
+          headers: {
+            apikey: config.SUPABASE_ANON_KEY,
+            authorization: `Bearer ${accessToken}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ email }),
+        },
+      );
+      if (!response.ok) {
+        let body: { code?: unknown; error_code?: unknown; message?: unknown; msg?: unknown } = {};
+        try {
+          body = (await response.json()) as typeof body;
+        } catch {
+          // Proxies can return an empty or non-JSON error response.
+        }
+        const error = new Error(
+          typeof body.msg === 'string'
+            ? body.msg
+            : typeof body.message === 'string'
+              ? body.message
+              : response.statusText,
+        );
+        Object.assign(error, {
+          code: typeof body.code === 'string'
+            ? body.code
+            : typeof body.error_code === 'string'
+              ? body.error_code
+              : undefined,
+          status: response.status,
+        });
+        throw error;
+      }
+    },
     async verifyOtp(email, code, type) {
       // Supabase's own OTP type enum has no 'register' — 'signup' is its
-      // equivalent for a new-account confirmation code.
+      // equivalent for a new-account confirmation code. 'recovery' and
+      // 'email_change' already match Supabase's names.
       const supabaseType = type === 'register' ? 'signup' : type;
       const { data, error } = await publicClient.auth.verifyOtp({
         email,

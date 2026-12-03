@@ -12,7 +12,7 @@ services:
     region: oregon
     branch: main
     autoDeploy: false
-    buildCommand: npm ci && npm run build
+    buildCommand: npm ci --include=dev && npm run build
     startCommand: npm start
     healthCheckPath: /health
     envVars:
@@ -20,6 +20,8 @@ services:
         value: '22'
       - key: NODE_ENV
         value: production
+      - key: LOG_PRETTY
+        value: 'true'
       - key: HOST
         value: 0.0.0.0
       # PORT is injected by Render; do not set it here.
@@ -51,6 +53,10 @@ services:
         value: '250'
       - key: AUTH_VERIFY_OTP_RATE_LIMIT_WINDOW
         value: 1 hour
+      - key: AUTH_CHANGE_EMAIL_RATE_LIMIT_MAX
+        value: '250'
+      - key: AUTH_CHANGE_EMAIL_RATE_LIMIT_WINDOW
+        value: 1 hour
       # Publicly exposes Swagger UI at /docs/. Set to false to keep the
       # OpenAPI document private in production.
       - key: DOCS_ENABLED
@@ -65,6 +71,12 @@ services:
       - key: SUPABASE_JWT_AUDIENCE
         value: authenticated
       - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: MULTISET_CLIENT_ID
+        sync: false
+      - key: MULTISET_CLIENT_SECRET
         sync: false
       - key: MULTISET_API_KEY
         sync: false

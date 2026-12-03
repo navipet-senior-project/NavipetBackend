@@ -10,6 +10,15 @@ const required = {
 };
 
 describe('parseEnv', () => {
+  it('allows missing and partial MultiSet credentials and parses a configured pair', () => {
+    const absent = parseEnv({ ...required, MULTISET_CLIENT_ID: ' ', MULTISET_CLIENT_SECRET: '' });
+    expect(absent.MULTISET_CLIENT_ID).toBeUndefined();
+    expect(absent.MULTISET_CLIENT_SECRET).toBeUndefined();
+    expect(parseEnv({ ...required, MULTISET_CLIENT_ID: 'test-client' }).MULTISET_CLIENT_ID).toBe('test-client');
+    expect(parseEnv({ ...required, MULTISET_CLIENT_ID: 'test-client', MULTISET_CLIENT_SECRET: 'test-secret' })).toMatchObject({
+      MULTISET_CLIENT_ID: 'test-client', MULTISET_CLIENT_SECRET: 'test-secret',
+    });
+  });
   it('applies development defaults and normalizes origins', () => {
     const env = parseEnv({
       ...required,
@@ -112,6 +121,8 @@ describe('parseEnv', () => {
     expect(env.AUTH_FORGOT_PASSWORD_RATE_LIMIT_WINDOW).toBe('1 hour');
     expect(env.AUTH_VERIFY_OTP_RATE_LIMIT_MAX).toBe(250);
     expect(env.AUTH_VERIFY_OTP_RATE_LIMIT_WINDOW).toBe('1 hour');
+    expect(env.AUTH_CHANGE_EMAIL_RATE_LIMIT_MAX).toBe(250);
+    expect(env.AUTH_CHANGE_EMAIL_RATE_LIMIT_WINDOW).toBe('1 hour');
   });
 
   it('rejects an invalid auth rate-limit window', () => {
@@ -131,6 +142,12 @@ describe('parseEnv', () => {
       parseEnv({
         ...required,
         AUTH_VERIFY_OTP_RATE_LIMIT_WINDOW: 'not-a-window',
+      }),
+    ).toThrow('Invalid environment configuration');
+    expect(() =>
+      parseEnv({
+        ...required,
+        AUTH_CHANGE_EMAIL_RATE_LIMIT_WINDOW: 'not-a-window',
       }),
     ).toThrow('Invalid environment configuration');
   });
@@ -174,4 +191,18 @@ describe('parseEnv', () => {
     ).toThrow('Invalid environment configuration');
   });
 
+  it.each([
+    ['development', undefined, true],
+    ['production', undefined, false],
+    ['test', undefined, false],
+    ['development', 'false', false],
+    ['production', 'true', true],
+    ['test', 'true', true],
+  ])('parses LOG_PRETTY for %s with override %s', (nodeEnv, pretty, expected) => {
+    expect(parseEnv({ ...required, NODE_ENV: nodeEnv, LOG_PRETTY: pretty }).LOG_PRETTY).toBe(expected);
+  });
+
+  it('rejects invalid LOG_PRETTY', () => {
+    expect(() => parseEnv({ ...required, LOG_PRETTY: 'sometimes' })).toThrow('Invalid environment configuration');
+  });
 });
