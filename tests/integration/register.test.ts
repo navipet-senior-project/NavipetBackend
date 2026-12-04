@@ -7,7 +7,7 @@ import { buildTestApp, TEST_ENV } from '../helpers/build-test-app.js';
 const anyString = expect.any(String) as unknown;
 
 const validPayload = {
-  firstName: 'Elbee',
+  firstName: 'Alex',
   lastName: 'Shark',
   email: 'student@example.com',
   password: 'Password1!',
@@ -85,7 +85,7 @@ describe('registration', () => {
     expect(signUp).toHaveBeenCalledWith({
       email: 'student@example.com',
       password: 'Password1!',
-      firstName: 'Elbee',
+      firstName: 'Alex',
       lastName: 'Shark',
       role: 'student',
     });
