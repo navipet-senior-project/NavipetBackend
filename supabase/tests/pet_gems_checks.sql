@@ -72,6 +72,6 @@ begin
   if public.buy_outfit('csulb_tee') <> 80 then raise exception 'csulb_tee price'; end if;
   if public.buy_outfit('grad_cap') <> 50 then raise exception 'grad_cap price'; end if;
   if public.buy_outfit('shades') <> 35 then raise exception 'shades price'; end if;
-  if public.buy_outfit('beach_hat') <> 10 then raise exception 'beach_hat price'; end if;
+  if exists(select 1 from public.pet_costumes where id = 'beach_hat') then raise exception 'beach_hat should not be for sale'; end if;
 end $$;
 rollback;

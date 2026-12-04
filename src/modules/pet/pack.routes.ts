@@ -36,6 +36,14 @@ type PurchaseResult =
 type OpeningResult =
   | { status: 'ok'; item: string; duplicate: boolean; unopened: number }
   | { status: 'empty' };
+type BatchOpeningResult =
+  | {
+      status: 'ok';
+      rewards: Array<{ item: string; rarity: string; duplicate: boolean; refund: number }>;
+      balance: number;
+      unopened: number;
+    }
+  | { status: 'insufficient'; unopened: number };
 
 const packDocs = {
   tags: ['Pet Packs'],
@@ -92,6 +100,34 @@ const packRoutes: FastifyPluginAsync = (app) => {
     }
     if (data.status === 'empty') {
       return reply.code(409).send({ error: { message: 'No unopened packs.' } });
+    }
+    return data;
+  });
+
+  app.post<{ Body: { quantity: number } }>('/pet/packs/open/batch', {
+    ...auth,
+    schema: {
+      ...packDocs,
+      body: {
+        type: 'object',
+        required: ['quantity'],
+        additionalProperties: false,
+        properties: { quantity: { type: 'integer', minimum: 1, maximum: 10 } },
+      },
+    },
+  }, async (request, reply) => {
+    const result = await clientFor(request).rpc('open_pet_packs_v3', {
+      p_quantity: request.body.quantity,
+    });
+    const data = result.data as BatchOpeningResult | null;
+    if (result.error || !data) {
+      request.log.error({ code: result.error?.code }, 'Unable to open pet packs');
+      return reply.code(503).send({ error: { message: 'Unable to open packs.' } });
+    }
+    if (data.status === 'insufficient') {
+      return reply.code(409).send({
+        error: { message: 'Not enough unopened packs.', unopened: data.unopened },
+      });
     }
     return data;
   });
