@@ -51,7 +51,7 @@ describe('auth route rate limits', () => {
     );
 
     const payload = {
-      firstName: 'Elbee',
+      firstName: 'Alex',
       lastName: 'Shark',
       email: 'student@example.com',
       password: 'Password1!',

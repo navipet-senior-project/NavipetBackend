@@ -65,7 +65,7 @@ export const RegisterBodySchema = Type.Object(
     firstName: Type.String({
       minLength: 1,
       maxLength: 50,
-      example: 'Elbee',
+      example: 'Alex',
     }),
     lastName: Type.String({
       minLength: 1,

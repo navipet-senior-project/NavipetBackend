@@ -47,7 +47,7 @@ describe('signUp gateway', () => {
       resources.signUp({
         email: 'student@example.com',
         password: 'a-long-user-password',
-        firstName: 'Elbee',
+        firstName: 'Alex',
         lastName: 'Shark',
         role: 'student',
       }),
@@ -66,7 +66,7 @@ describe('signUp gateway', () => {
       resources.signUp({
         email: 'student@example.com',
         password: 'a-long-user-password',
-        firstName: 'Elbee',
+        firstName: 'Alex',
         lastName: 'Shark',
         role: 'student',
       }),
@@ -90,7 +90,7 @@ describe('signUp gateway', () => {
       resources.signUp({
         email: 'student@example.com',
         password: 'a-long-user-password',
-        firstName: 'Elbee',
+        firstName: 'Alex',
         lastName: 'Shark',
         role: 'student',
       }),
@@ -106,7 +106,7 @@ describe('signUp gateway', () => {
     await resources.signUp({
       email: 'student@example.com',
       password: 'a-long-user-password',
-      firstName: 'Elbee',
+      firstName: 'Alex',
       lastName: 'Shark',
       role: 'student',
     });
@@ -121,9 +121,9 @@ describe('signUp gateway', () => {
       };
     };
     expect(body.data).toEqual({
-      first_name: 'Elbee',
+      first_name: 'Alex',
       last_name: 'Shark',
-      display_name: 'Elbee Shark',
+      display_name: 'Alex Shark',
       role: 'student',
     });
   });
