@@ -30,7 +30,7 @@ services:
       - key: BODY_LIMIT_BYTES
         value: '1048576'
       - key: RATE_LIMIT_MAX
-        value: '250'
+        value: '1200'
       - key: RATE_LIMIT_WINDOW
         value: 1 hour
       - key: AUTH_LOGIN_RATE_LIMIT_MAX

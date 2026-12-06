@@ -1,5 +1,5 @@
 export const DEFAULT_BODY_LIMIT_BYTES = 1_048_576;
-export const DEFAULT_RATE_LIMIT_MAX = 250;
+export const DEFAULT_RATE_LIMIT_MAX = 1200;
 export const DEFAULT_RATE_LIMIT_WINDOW = '1 hour';
 export const DEFAULT_AUTH_LOGIN_RATE_LIMIT_MAX = 250;
 export const DEFAULT_AUTH_LOGIN_RATE_LIMIT_WINDOW = '1 hour';
