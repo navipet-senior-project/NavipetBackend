@@ -31,7 +31,7 @@ describe('parseEnv', () => {
       HOST: '0.0.0.0',
       LOG_LEVEL: 'info',
       BODY_LIMIT_BYTES: 1_048_576,
-      RATE_LIMIT_MAX: 250,
+      RATE_LIMIT_MAX: 1200,
       RATE_LIMIT_WINDOW: '1 hour',
       DOCS_ENABLED: true,
       CORS_ORIGINS: [
