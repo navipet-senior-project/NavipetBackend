@@ -319,6 +319,10 @@ renewal during an active Unity session remains a separate integration task.
 
 ## Pet gems and costumes
 
+`GET /pet/assets` returns `{ assets: [{ filename, url }] }` for
+`navipet-12.png` through `navipet-24.png`. The endpoint and the Supabase
+image URLs are public. Use the URLs to preview the costume artwork.
+
 All endpoints require a standard `Authorization: Bearer <access-token>` session.
 Gems use the existing points wallet, kept in sync with `profiles.gems` (the larger value wins on migration; clients cannot write `profiles.gems` directly). The user is derived from the token.
 

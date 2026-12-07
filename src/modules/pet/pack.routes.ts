@@ -50,10 +50,49 @@ const packDocs = {
   security: [{ bearerAuth: [] }],
 };
 
+const costumeArtwork = Array.from(
+  { length: 13 },
+  (_, index) => `navipet-${index + 12}.png`,
+);
+
 const packRoutes: FastifyPluginAsync = (app) => {
   const auth = { preHandler: app.authenticate };
   const clientFor = (request: FastifyRequest) =>
     app.supabase.forAccessToken(session(request).token);
+
+  app.get('/pet/assets', {
+    schema: {
+      tags: packDocs.tags,
+      summary: 'List pet costume artwork',
+      response: {
+        200: {
+          type: 'object',
+          required: ['assets'],
+          properties: {
+            assets: {
+              type: 'array',
+              items: {
+                type: 'object',
+                required: ['filename', 'url'],
+                properties: {
+                  filename: { type: 'string' },
+                  url: { type: 'string', format: 'uri' },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  }, async () => {
+    const bucket = app.supabase.publicClient.storage.from('navipet-art');
+    return {
+      assets: costumeArtwork.map(filename => ({
+        filename,
+        url: bucket.getPublicUrl(filename).data.publicUrl,
+      })),
+    };
+  });
 
   app.get('/pet/packs', { ...auth, schema: packDocs }, async (request, reply) => {
     const client = clientFor(request);
