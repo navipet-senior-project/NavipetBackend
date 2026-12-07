@@ -10,7 +10,7 @@
     },
     {
       "itemId": "red_skull_hat",
-      "name": "Red Skull Hat",
+      "name": "Red Witch Hat",
       "category": "hats",
       "rarity": "epic",
       "filename": "navipet-13.png"
@@ -45,7 +45,7 @@
     },
     {
       "itemId": "red_dot_headband",
-      "name": "Red Dot Headband",
+      "name": "Japan Headband",
       "category": "hats",
       "rarity": "common",
       "filename": "navipet-18.png"
