@@ -5,78 +5,91 @@
       "itemId": "mustache_and_brows",
       "name": "Mustache and Brows",
       "category": "accessories",
+      "rarity": "uncommon",
       "filename": "navipet-12.png"
     },
     {
       "itemId": "red_skull_hat",
       "name": "Red Skull Hat",
       "category": "hats",
+      "rarity": "epic",
       "filename": "navipet-13.png"
     },
     {
       "itemId": "santa_hat",
       "name": "Santa Hat",
       "category": "hats",
+      "rarity": "rare",
       "filename": "navipet-14.png"
     },
     {
       "itemId": "sombrero",
       "name": "Sombrero",
       "category": "hats",
+      "rarity": "rare",
       "filename": "navipet-15.png"
     },
     {
       "itemId": "tree_tee",
       "name": "Tree Tee",
       "category": "clothes",
+      "rarity": "common",
       "filename": "navipet-16.png"
     },
     {
       "itemId": "number_one_headband",
       "name": "Number One Headband",
       "category": "hats",
+      "rarity": "common",
       "filename": "navipet-17.png"
     },
     {
       "itemId": "red_dot_headband",
       "name": "Red Dot Headband",
       "category": "hats",
+      "rarity": "common",
       "filename": "navipet-18.png"
     },
     {
       "itemId": "ruby_crown",
       "name": "Ruby Crown",
       "category": "hats",
+      "rarity": "legendary",
       "filename": "navipet-19.png"
     },
     {
       "itemId": "rainbow_tote",
       "name": "Rainbow Tote",
       "category": "accessories",
+      "rarity": "rare",
       "filename": "navipet-20.png"
     },
     {
       "itemId": "yin_yang_tee",
       "name": "Yin Yang Tee",
       "category": "clothes",
+      "rarity": "uncommon",
       "filename": "navipet-21.png"
     },
     {
       "itemId": "pixel_face_tee",
       "name": "Pixel Face Tee",
       "category": "clothes",
+      "rarity": "uncommon",
       "filename": "navipet-22.png"
     },
     {
       "itemId": "flower_tee",
       "name": "Flower Tee",
       "category": "clothes",
+      "rarity": "common",
       "filename": "navipet-23.png"
     },
     {
       "itemId": "smiley_cap",
       "name": "Smiley Cap",
       "category": "hats",
+      "rarity": "uncommon",
       "filename": "navipet-24.png"
     }
   ]

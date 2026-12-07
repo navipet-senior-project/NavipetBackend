@@ -13,7 +13,10 @@ insert into public.outfit_purchases(user_id, outfit_id)
 select '71d892d2-3fb4-44a1-8e02-000000000001', id from (values
   ('gold_lb_shirt'), ('lb_cap'), ('eyepatch'), ('graduation_cap'),
   ('shades'), ('fih_calling_tee'), ('cowboy_hat'), ('skull_eyepatch'),
-  ('purple_outfit'), ('gold_lb_outfit')
+  ('purple_outfit'), ('gold_lb_outfit'),
+  ('tree_tee'), ('number_one_headband'), ('red_dot_headband'), ('flower_tee'),
+  ('mustache_and_brows'), ('yin_yang_tee'), ('pixel_face_tee'), ('smiley_cap'),
+  ('santa_hat'), ('sombrero'), ('rainbow_tote'), ('red_skull_hat'), ('ruby_crown')
 ) as items(id);
 
 select set_config('request.jwt.claim.sub', '71d892d2-3fb4-44a1-8e02-000000000001', true);
