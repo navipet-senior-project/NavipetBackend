@@ -328,8 +328,9 @@ rewards, and Flutter reference it.
 Signed-in clients can read the catalog through the existing Supabase Data API.
 For example, `GET /rest/v1/pet_item_catalog?order=category,name` lists the 23
 pack costumes by category. Each row's `storage_bucket` and `storage_path`
-identify its PNG. The current pack and wardrobe rules use their existing item
-lists.
+identify its PNG. The catalog drives pack rewards and wardrobe categories.
+Owned legacy outfits still equip in their original slots. `csulb_tee` is
+clothes, while `grad_cap` and `beach_hat` are hats.
 
 All endpoints require a standard `Authorization: Bearer <access-token>` session.
 Gems use the existing points wallet, kept in sync with `profiles.gems` (the larger value wins on migration; clients cannot write `profiles.gems` directly). The user is derived from the token.
@@ -340,6 +341,30 @@ Gems use the existing points wallet, kept in sync with `profiles.gems` (the larg
 - `POST /pet/costumes/equip` accepts `{ "outfitId": "..." }` for an owned outfit and returns `balance` and `equippedOutfit`.
 
 A purchase with insufficient gems returns HTTP 409, error code `INSUFFICIENT_GEMS`, and `error.shortfall` with the number of additional gems needed. Unknown costumes and attempts to equip unowned outfits return 404. Apply the migration before using these endpoints; costume assets and catalogue seeding are separate follow-ups. The legacy `buy_outfit` RPC also uses the catalogue, which keeps the original four outfits and prices.
+
+### Pet pack catalog
+
+`GET /pet/packs/catalog` requires a standard Supabase bearer token. It returns
+`{ tiers, items }`.
+
+- `tiers` lists `{ rarity, weight, chance, duplicateRefund }` from common to
+  legendary. `chance` is a fraction from 0 to 1.
+- `items` lists `{ itemId, name, category, rarity, imageUrl }`. Each public
+  artwork URL comes from the item's Storage bucket and path.
+
+Single opens with `catalogVersion: 2` and batch opens use these tier weights
+and gem refunds from `pet_rarity_tiers`. Each tier's chance is its weight
+divided by the total weight of tiers with items. Empty tiers have zero chance.
+Each item within the rolled tier has an equal chance. The first copy grants
+ownership. Later copies refund the tier's gem amount.
+
+| Rarity | Seeded weight | Chance with all tiers populated | Duplicate refund |
+| --- | ---: | ---: | ---: |
+| Common | 16 | 51.61% | 2 gems |
+| Uncommon | 8 | 25.81% | 4 gems |
+| Rare | 4 | 12.90% | 6 gems |
+| Epic | 2 | 6.45% | 10 gems |
+| Legendary | 1 | 3.23% | 20 gems |
 
 ### Daily login reward
 
