@@ -319,6 +319,18 @@ renewal during an active Unity session remains a separate integration task.
 
 ## Pet gems and costumes
 
+The Supabase `pet_item_catalog` table stores costume names, categories, rarities,
+and artwork references. In the Supabase Table Editor, filter `category` by
+`hats`, `clothes`, or `accessories`. Use `name` for display name changes.
+Treat `item_id` as a stable identifier because ownership, wardrobe, pack
+rewards, and Flutter reference it.
+
+Signed-in clients can read the catalog through the existing Supabase Data API.
+For example, `GET /rest/v1/pet_item_catalog?order=category,name` lists the 23
+pack costumes by category. Each row's `storage_bucket` and `storage_path`
+identify its PNG. The current pack and wardrobe rules use their existing item
+lists.
+
 All endpoints require a standard `Authorization: Bearer <access-token>` session.
 Gems use the existing points wallet, kept in sync with `profiles.gems` (the larger value wins on migration; clients cannot write `profiles.gems` directly). The user is derived from the token.
 
