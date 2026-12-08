@@ -5,6 +5,7 @@ import Type from 'typebox';
 import { AppError } from '../../common/errors/app-error.js';
 import { ErrorCode } from '../../common/errors/error-codes.js';
 import { ErrorResponseSchema } from '../../common/errors/error-response.schema.js';
+import { claimDailyLogin, petGemsRpc, readPetWallet } from './pet-gems.service.js';
 
 const outfit = Type.Object(
   { outfitId: Type.String({ minLength: 1, maxLength: 200 }) },
@@ -39,19 +40,11 @@ type Costume = { id: string; name: string; price: number; assetReference: string
 type PurchaseResult = { status: string; shortfall?: number; balance: number; equippedOutfit: string | null };
 
 const petGemsRoutes: FastifyPluginCallbackTypebox = (fastify, _options, done) => {
-  async function rpc<T>(request: FastifyRequest, name: string, args?: Record<string, unknown>): Promise<T> {
-    const { data, error } = await fastify.supabase.forAccessToken(request.accessToken as string).rpc(name, args) as {
-      data: unknown; error: { code?: unknown } | null;
-    };
-    if (error) {
-      const upstreamCode = typeof error.code === 'string' && /^(?:[0-9A-Z]{5}|PGRST[0-9]{3})$/.test(error.code)
-        ? error.code : undefined;
-      request.log.error({ rpcName: name, upstreamCode }, 'Pet gems RPC failed');
-      throw new AppError({
-        code: ErrorCode.UPSTREAM_ERROR, statusCode: 502, message: 'Pet gems storage unavailable',
-      });
-    }
-    return data as T;
+  const clientFor = (request: FastifyRequest) =>
+    fastify.supabase.forAccessToken(request.accessToken as string);
+
+  function rpc<T>(request: FastifyRequest, name: string, args?: Record<string, unknown>) {
+    return petGemsRpc<T>(clientFor(request), request.log, name, args);
   }
 
   fastify.get('/pet/gems', {
@@ -60,7 +53,7 @@ const petGemsRoutes: FastifyPluginCallbackTypebox = (fastify, _options, done) =>
       ...schema('Get gem balance and owned outfits'),
       response: { ...errors, 200: Type.Object({ ...wallet.properties, ownedOutfits: Type.Array(Type.String()) }) },
     },
-  }, async request => rpc(request, 'get_pet_gems'));
+  }, async request => readPetWallet(clientFor(request), request.log));
 
   fastify.get('/pet/costumes', {
     preHandler: fastify.authenticate,
@@ -107,13 +100,7 @@ const petGemsRoutes: FastifyPluginCallbackTypebox = (fastify, _options, done) =>
       response: { ...errors, 200: Type.Object({ balance: Type.Integer(), earned: Type.Integer() }) },
     },
   }, async request => {
-    const result = await rpc<{ status: string; balance: number; earned: number }>(
-      request, 'claim_daily_login',
-    );
-    if (result.status !== 'ok') throw new AppError({
-      code: ErrorCode.UPSTREAM_ERROR, statusCode: 502, message: 'Pet gems storage unavailable',
-    });
-    return { balance: result.balance, earned: result.earned };
+    return claimDailyLogin(clientFor(request), request.log);
   });
 
   // Navigation credit stays off until arrival verification is decided: a client-supplied

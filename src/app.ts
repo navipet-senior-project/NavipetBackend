@@ -18,6 +18,7 @@ import {
 import authRoutes from './modules/auth/auth.routes.js';
 import healthRoutes from './modules/health/health.routes.js';
 import petGemsRoutes from './modules/pet-gems/pet-gems.routes.js';
+import petScreenRoutes from './modules/pet-screen/pet-screen.routes.js';
 import campusRoutes from './modules/campus/campus.routes.js';
 import wifiRoutes from './modules/campus/wifi.routes.js';
 import packRoutes from './modules/pet/pack.routes.js';
@@ -129,6 +130,7 @@ export async function buildApp(
   await app.register(accessibilityRoutes);
   await app.register(healthRoutes);
   await app.register(petGemsRoutes);
+  await app.register(petScreenRoutes);
 
   return app;
 }
