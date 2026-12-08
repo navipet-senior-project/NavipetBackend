@@ -36,6 +36,29 @@ describe('pet gems', () => {
     const response = await app.inject({ method: 'GET', url: '/pet/costumes', headers });
     expect(response.json()).toEqual({ costumes: [{ id: 'hat', name: 'Hat', price: 10, assetReference: 'hat.png', owned: false }] });
   });
+  it('logs the database code for a missing costume table without logging raw details', async () => {
+    const { app, rpc } = await setup(null);
+    const logError = vi.fn();
+    app.addHook('onRequest', (request, _reply, done) => {
+      vi.spyOn(request.log, 'error').mockImplementation(logError);
+      done();
+    });
+    rpc.mockResolvedValue({
+      data: null,
+      error: { code: '42P01', message: 'relation "public.pet_costumes" does not exist', details: 'secret detail' },
+    });
+
+    const response = await app.inject({ method: 'GET', url: '/pet/costumes', headers });
+
+    expect(response.statusCode).toBe(502);
+    expect(response.json()).toMatchObject({ error: { code: 'INTERNAL_ERROR' } });
+    expect(response.body).not.toContain('42P01');
+    expect(logError).toHaveBeenCalledWith(
+      { rpcName: 'get_pet_costumes', upstreamCode: '42P01' },
+      'Pet gems RPC failed',
+    );
+    expect(JSON.stringify(logError.mock.calls)).not.toContain('secret detail');
+  });
   it('buys and equips with one RPC and rejects client prices', async () => {
     const { app, rpc } = await setup({ status: 'ok', balance: 280, equippedOutfit: 'hat' });
     const response = await app.inject({ method: 'POST', url: '/pet/costumes/buy', headers, payload: { outfitId: 'hat', equip: true } });

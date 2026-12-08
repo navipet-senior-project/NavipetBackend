@@ -1,4 +1,5 @@
 import type { FastifyPluginCallbackTypebox } from '@fastify/type-provider-typebox';
+import type { FastifyRequest } from 'fastify';
 import Type from 'typebox';
 
 import { AppError } from '../../common/errors/app-error.js';
@@ -38,13 +39,18 @@ type Costume = { id: string; name: string; price: number; assetReference: string
 type PurchaseResult = { status: string; shortfall?: number; balance: number; equippedOutfit: string | null };
 
 const petGemsRoutes: FastifyPluginCallbackTypebox = (fastify, _options, done) => {
-  async function rpc<T>(token: string, name: string, args?: Record<string, unknown>): Promise<T> {
-    const { data, error } = await fastify.supabase.forAccessToken(token).rpc(name, args) as {
-      data: unknown; error: unknown;
+  async function rpc<T>(request: FastifyRequest, name: string, args?: Record<string, unknown>): Promise<T> {
+    const { data, error } = await fastify.supabase.forAccessToken(request.accessToken as string).rpc(name, args) as {
+      data: unknown; error: { code?: unknown } | null;
     };
-    if (error) throw new AppError({
-      code: ErrorCode.UPSTREAM_ERROR, statusCode: 502, message: 'Pet gems storage unavailable', cause: error,
-    });
+    if (error) {
+      const upstreamCode = typeof error.code === 'string' && /^(?:[0-9A-Z]{5}|PGRST[0-9]{3})$/.test(error.code)
+        ? error.code : undefined;
+      request.log.error({ rpcName: name, upstreamCode }, 'Pet gems RPC failed');
+      throw new AppError({
+        code: ErrorCode.UPSTREAM_ERROR, statusCode: 502, message: 'Pet gems storage unavailable',
+      });
+    }
     return data as T;
   }
 
@@ -54,7 +60,7 @@ const petGemsRoutes: FastifyPluginCallbackTypebox = (fastify, _options, done) =>
       ...schema('Get gem balance and owned outfits'),
       response: { ...errors, 200: Type.Object({ ...wallet.properties, ownedOutfits: Type.Array(Type.String()) }) },
     },
-  }, async request => rpc(request.accessToken as string, 'get_pet_gems'));
+  }, async request => rpc(request, 'get_pet_gems'));
 
   fastify.get('/pet/costumes', {
     preHandler: fastify.authenticate,
@@ -64,7 +70,7 @@ const petGemsRoutes: FastifyPluginCallbackTypebox = (fastify, _options, done) =>
         id: Type.String(), name: Type.String(), price: Type.Integer(), assetReference: Type.String(), owned: Type.Boolean(),
       })) }) },
     },
-  }, async request => ({ costumes: await rpc<Costume[]>(request.accessToken as string, 'get_pet_costumes') }));
+  }, async request => ({ costumes: await rpc<Costume[]>(request, 'get_pet_costumes') }));
 
   function outcome(result: PurchaseResult) {
     if (result.status === 'not_found') throw new AppError({
@@ -83,14 +89,14 @@ const petGemsRoutes: FastifyPluginCallbackTypebox = (fastify, _options, done) =>
   fastify.post('/pet/costumes/buy', {
     preHandler: fastify.authenticate,
     schema: { ...schema('Buy and optionally equip a costume'), body: purchase, response },
-  }, async request => outcome(await rpc<PurchaseResult>(request.accessToken as string, 'purchase_pet_costume', {
+  }, async request => outcome(await rpc<PurchaseResult>(request, 'purchase_pet_costume', {
     p_outfit_id: request.body.outfitId, p_equip: request.body.equip ?? false,
   })));
 
   fastify.post('/pet/costumes/equip', {
     preHandler: fastify.authenticate,
     schema: { ...schema('Equip an owned costume'), body: outfit, response },
-  }, async request => outcome(await rpc<PurchaseResult>(request.accessToken as string, 'equip_pet_costume', {
+  }, async request => outcome(await rpc<PurchaseResult>(request, 'equip_pet_costume', {
     p_outfit_id: request.body.outfitId,
   })));
 
@@ -102,7 +108,7 @@ const petGemsRoutes: FastifyPluginCallbackTypebox = (fastify, _options, done) =>
     },
   }, async request => {
     const result = await rpc<{ status: string; balance: number; earned: number }>(
-      request.accessToken as string, 'claim_daily_login',
+      request, 'claim_daily_login',
     );
     if (result.status !== 'ok') throw new AppError({
       code: ErrorCode.UPSTREAM_ERROR, statusCode: 502, message: 'Pet gems storage unavailable',
