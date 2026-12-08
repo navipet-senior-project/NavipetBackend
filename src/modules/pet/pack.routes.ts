@@ -1,8 +1,8 @@
 import type { FastifyPluginAsync, FastifyRequest } from 'fastify';
-import type { SupabaseClient } from '@supabase/supabase-js';
 import { AppError } from '../../common/errors/app-error.js';
 import { ErrorCode } from '../../common/errors/error-codes.js';
-import { PackCatalogRouteSchema, packRarities, type PackRarity } from './pack.schema.js';
+import { PackCatalogRouteSchema } from './pack.schema.js';
+import { readPetCatalog, readPetWardrobe } from './pet.reads.js';
 
 const itemSchema = {
   type: 'object',
@@ -15,10 +15,6 @@ const itemSchema = {
 };
 
 type WardrobeItem = { itemId: string; category: 'hats' | 'clothes' | 'accessories' };
-
-function wardrobe(client: SupabaseClient, userId: string) {
-  return client.from('pet_wardrobe').select('category,outfit_id').eq('user_id', userId);
-}
 
 function session(request: FastifyRequest) {
   if (!request.user || !request.accessToken) {
@@ -46,16 +42,6 @@ type BatchOpeningResult =
     }
   | { status: 'insufficient'; unopened: number };
 
-type RarityTierRow = { rarity: PackRarity; weight: number; duplicate_refund: number };
-type CatalogItemRow = {
-  item_id: string;
-  name: string;
-  category: WardrobeItem['category'];
-  rarity: PackRarity;
-  storage_bucket: string;
-  storage_path: string;
-};
-
 const packDocs = {
   tags: ['Pet Packs'],
   security: [{ bearerAuth: [] }],
@@ -71,7 +57,7 @@ const packRoutes: FastifyPluginAsync = (app) => {
     const [packs, wallet, items] = await Promise.all([
       client.rpc('get_pet_packs'),
       client.rpc('get_pet_gems'),
-      wardrobe(client, session(request).userId),
+      readPetWardrobe(client, session(request).userId),
     ]);
 
     const inventory = packs.data as { unopened: number; owned: string[] } | null;
@@ -83,47 +69,8 @@ const packRoutes: FastifyPluginAsync = (app) => {
     return { ...inventory, balance: balance.balance, equipped: items.data };
   });
 
-  app.get('/pet/packs/catalog', { ...auth, schema: PackCatalogRouteSchema }, async (request) => {
-    const client = clientFor(request);
-    const [tiers, items] = await Promise.all([
-      client.from('pet_rarity_tiers').select('rarity,weight,duplicate_refund')
-        .overrideTypes<RarityTierRow[], { merge: false }>(),
-      client.from('pet_item_catalog').select('item_id,name,category,rarity,storage_bucket,storage_path')
-        .overrideTypes<CatalogItemRow[], { merge: false }>(),
-    ]);
-
-    const tierRows = tiers.data;
-    const itemRows = items.data;
-    if (tiers.error || items.error || !tierRows || !itemRows) {
-      request.log.error({ codes: [tiers.error?.code, items.error?.code] }, 'Unable to load pet pack catalog');
-      throw new AppError({
-        code: ErrorCode.INTERNAL_ERROR,
-        statusCode: 503,
-        message: 'Unable to load pet pack catalog.',
-      });
-    }
-
-    const populated = new Set(itemRows.map((item) => item.rarity));
-    const totalWeight = tierRows.reduce((total, tier) =>
-      total + (populated.has(tier.rarity) ? tier.weight : 0), 0);
-
-    return {
-      tiers: tierRows.sort((a, b) => packRarities.indexOf(a.rarity) - packRarities.indexOf(b.rarity))
-        .map((tier) => ({
-          rarity: tier.rarity,
-          weight: tier.weight,
-          chance: populated.has(tier.rarity) ? tier.weight / totalWeight : 0,
-          duplicateRefund: tier.duplicate_refund,
-        })),
-      items: itemRows.map((item) => ({
-        itemId: item.item_id,
-        name: item.name,
-        category: item.category,
-        rarity: item.rarity,
-        imageUrl: client.storage.from(item.storage_bucket).getPublicUrl(item.storage_path).data.publicUrl,
-      })),
-    };
-  });
+  app.get('/pet/packs/catalog', { ...auth, schema: PackCatalogRouteSchema }, async (request) =>
+    readPetCatalog(clientFor(request), request.log));
 
   app.post<{ Body: { quantity: number } }>('/pet/packs/buy', {
     ...auth,
@@ -186,7 +133,7 @@ const packRoutes: FastifyPluginAsync = (app) => {
   });
 
   app.get('/pet/wardrobe', { ...auth, schema: packDocs }, async (request, reply) => {
-    const { data, error } = await wardrobe(clientFor(request), session(request).userId);
+    const { data, error } = await readPetWardrobe(clientFor(request), session(request).userId);
     if (error) {
       request.log.error({ code: error.code }, 'Unable to load pet wardrobe');
       return reply.code(503).send({ error: { message: 'Unable to load wardrobe.' } });
