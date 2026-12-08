@@ -51,9 +51,10 @@ export function createPetScreenLoader() {
   }
 
   return async (client: SupabaseClient, userId: string, log: FastifyBaseLogger) => {
+    // Taken before the claim: a claim that straddles midnight must not skip a reward day.
+    const reset = nextResetAt(Date.now());
     const dailyLoginEarned = await part('dailyLoginEarned', log, async () =>
       (await claimDailyLogin(client, log)).earned);
-    const reset = nextResetAt(Date.now());
     const [wallet, wardrobe, catalog] = await Promise.all([
       part('wallet', log, () => readPetWallet(client, log)),
       part('wardrobe', log, async () => {
