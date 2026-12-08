@@ -399,21 +399,69 @@ describe('classes routes', () => {
     expect(response.json()).toMatchObject({ error: { code: 'NOT_FOUND' } });
   });
 
-  it('rejects an invalid body', async () => {
+  it.each([
+    [{ weekdays: [8] }, 'weekdays', 'distinct weekday numbers'],
+    [{ weekdays: [1, 1] }, 'weekdays', 'distinct weekday numbers'],
+    [{ startTime: 'private-invalid-value' }, 'startTime', '08:00'],
+    [{ endTime: '24:00' }, 'endTime', '09:15'],
+    [{ isOnline: 'private-invalid-value' }, 'isOnline', 'true or false'],
+  ])('names the invalid field in class write requests (%j)', async (payload, field, hint) => {
+    const createClass = vi.fn();
+    const updateClass = vi.fn();
     app = await buildTestApp(
       {},
-      { supabaseResources: resources(), externalPlaces: noExternal(), authVerifier: verifiedVerifier() },
+      { supabaseResources: resources({ createClass, updateClass }), externalPlaces: noExternal(), authVerifier: verifiedVerifier() },
     );
 
+    const headers = { authorization: 'Bearer valid-access-token' };
+    const responses = await Promise.all([
+      app.inject({ method: 'POST', url: '/classes', headers, payload: { ...createBody, ...payload } }),
+      app.inject({ method: 'PATCH', url: `/classes/${classRecord().id}`, headers, payload }),
+    ]);
+
+    for (const response of responses) {
+      expect(response.statusCode).toBe(422);
+      expect(response.json()).toMatchObject({
+        error: { code: 'VALIDATION_ERROR', message: expect.stringContaining('Invalid `' + field + '`.') as unknown },
+      });
+      expect(response.body).toContain(hint);
+      expect(response.body).not.toContain('private-invalid-value');
+    }
+    expect(createClass).not.toHaveBeenCalled();
+    expect(updateClass).not.toHaveBeenCalled();
+  });
+
+  it('names a missing required field and an invalid PATCH path parameter', async () => {
+    app = await buildTestApp({}, { supabaseResources: resources(), authVerifier: verifiedVerifier() });
+    const headers = { authorization: 'Bearer valid-access-token' };
+    const responses = await Promise.all([
+      app.inject({ method: 'POST', url: '/classes', headers, payload: {} }),
+      app.inject({ method: 'PATCH', url: '/classes/private-invalid-id', headers, payload: { room: '3-3' } }),
+    ]);
+
+    expect(responses.map(({ statusCode }) => statusCode)).toEqual([422, 422]);
+    expect(responses[0].json()).toMatchObject({
+      error: { code: 'VALIDATION_ERROR', message: 'Missing required field `courseCode`.' },
+    });
+    expect(responses[1].json()).toMatchObject({
+      error: { code: 'VALIDATION_ERROR', message: 'Invalid `classId`. Use a valid UUID.' },
+    });
+  });
+
+  it('does not echo unknown property names in validation messages', async () => {
+    app = await buildTestApp({}, { supabaseResources: resources(), authVerifier: verifiedVerifier() });
     const response = await app.inject({
       method: 'POST',
       url: '/classes',
       headers: { authorization: 'Bearer valid-access-token' },
-      payload: { ...createBody, weekdays: [8] },
+      payload: { ...createBody, 'private-unknown-field': 1 },
     });
 
     expect(response.statusCode).toBe(422);
-    expect(response.json()).toMatchObject({ error: { code: anyString } });
+    expect(response.json()).toMatchObject({
+      error: { code: 'VALIDATION_ERROR', message: 'Invalid request body. Send an object containing only supported class fields.' },
+    });
+    expect(response.body).not.toContain('private-unknown-field');
   });
 
   describe('schedule conflicts', () => {
@@ -445,7 +493,7 @@ describe('classes routes', () => {
       expect(response.json()).toEqual({
         error: {
           code: 'CLASS_TIME_CONFLICT',
-          message: 'This class conflicts with an existing class.',
+          message: 'This class conflicts with CECS 274 on Tu (4:00 PM-5:50 PM).',
           requestId: anyString,
           conflicts: [
             {
@@ -527,9 +575,35 @@ describe('classes routes', () => {
 
       expect(response.statusCode).toBe(409);
       expect(response.json()).toMatchObject({
-        error: { code: 'CLASS_TIME_CONFLICT', conflicts: [{ existingClassId: cecs274.id, day: 'Tu' }] },
+        error: {
+          code: 'CLASS_TIME_CONFLICT',
+          message: 'This class conflicts with CECS 274 on Tu (4:00 PM-5:50 PM).',
+          conflicts: [{ existingClassId: cecs274.id, day: 'Tu' }],
+        },
       });
       expect(response.body).not.toContain('class time conflict');
+    });
+
+    it('returns an actionable 409 when the raced conflict is no longer listed', async () => {
+      app = await buildTestApp({}, {
+        supabaseResources: resources({
+          createClass: vi.fn().mockRejectedValue({ code: '23P01', message: 'class time conflict' }),
+          findBuildingByCode: vi.fn().mockResolvedValue(vecBuilding),
+        }),
+        externalPlaces: noExternal(),
+        authVerifier: verifiedVerifier(),
+      });
+
+      const response = await app.inject({ method: 'POST', url: '/classes', headers: auth, payload: conflictingBody });
+
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toMatchObject({
+        error: {
+          code: 'CLASS_TIME_CONFLICT',
+          message: 'This class conflicts with an existing class. Refresh your schedule and try a different time.',
+          conflicts: [],
+        },
+      });
     });
 
     it('still returns a generic 502 for other storage failures', async () => {
@@ -565,7 +639,11 @@ describe('classes routes', () => {
 
       expect(response.statusCode).toBe(409);
       expect(response.json()).toMatchObject({
-        error: { code: 'CLASS_TIME_CONFLICT', conflicts: [{ existingCourse: 'CECS 274', day: 'Th' }] },
+        error: {
+          code: 'CLASS_TIME_CONFLICT',
+          message: 'This class conflicts with CECS 274 on Th (4:00 PM-5:50 PM).',
+          conflicts: [{ existingCourse: 'CECS 274', day: 'Th' }],
+        },
       });
       expect(updateClass).not.toHaveBeenCalled();
     });
@@ -652,10 +730,13 @@ describe('classes routes', () => {
     }
 
     it.each([
-      ['a CSULB range in time', { time: '4-6:45PM' }],
-      ['AM/PM startTime and endTime', { startTime: '4:00 PM', endTime: '6:45pm' }],
-      ['24-hour startTime and endTime', { startTime: '16:00', endTime: '18:45' }],
-    ])('stores %s as 24-hour times', async (_label, times) => {
+      ['a CSULB range in time', { time: '4-6:45PM' }, '16:00', '18:45'],
+      ['AM/PM startTime and endTime', { startTime: '4:00 PM', endTime: '6:45pm' }, '16:00', '18:45'],
+      ['24-hour startTime and endTime', { startTime: '16:00', endTime: '18:45' }, '16:00', '18:45'],
+      ['the earliest start and shortest duration', { time: '6-6:25AM' }, '06:00', '06:25'],
+      ['the longest duration', { startTime: '06:00', endTime: '16:00' }, '06:00', '16:00'],
+      ['an off-grid meeting ending at 11:59 PM', { startTime: '23:09', endTime: '23:59' }, '23:09', '23:59'],
+    ])('stores %s as 24-hour times', async (_label, times, startTime, endTime) => {
       const createClass = vi.fn().mockResolvedValue(classRecord());
       app = await createApp({ createClass });
 
@@ -665,7 +746,7 @@ describe('classes routes', () => {
       expect(createClass).toHaveBeenCalledWith(
         'valid-access-token',
         verifiedUser.id,
-        expect.objectContaining({ startTime: '16:00', endTime: '18:45' }),
+        expect.objectContaining({ startTime, endTime }),
       );
       expect(createClass.mock.calls[0]?.[2]).not.toHaveProperty('time');
     });
@@ -681,6 +762,7 @@ describe('classes routes', () => {
       expect(response.json()).toMatchObject({
         error: {
           code: 'CLASS_TIME_CONFLICT',
+          message: 'This class conflicts with CECS 274 on M, W, F (11:00 AM-11:50 AM).',
           conflicts: ['M', 'W', 'F'].map((day) =>
             expect.objectContaining({ day, newTime: '11:00 AM-12:15 PM', existingTime: '11:00 AM-11:50 AM' }) as unknown),
         },
@@ -696,6 +778,9 @@ describe('classes routes', () => {
       ['an ambiguous range with no AM/PM', { time: '8-8:50' }, 'not a recognized'],
       ['a range that ends before it starts', { time: '3PM-1PM' }, 'not a recognized'],
       ['an AM/PM end before its start', { startTime: '4 PM', endTime: '3 PM' }, 'End time must be later'],
+      ['a start before 6 AM', { time: '5:59-7AM' }, 'Class start time must be 6:00 AM or later.'],
+      ['a 24-minute duration', { time: '6-6:24AM' }, 'A class must be at least 25 minutes long.'],
+      ['a 601-minute duration', { startTime: '06:00', endTime: '16:01' }, 'A class cannot be longer than 10 hours.'],
     ])('returns 422 for %s', async (_label, times, message) => {
       const createClass = vi.fn();
       app = await createApp({ createClass });
@@ -708,14 +793,6 @@ describe('classes routes', () => {
       expect(createClass).not.toHaveBeenCalled();
     });
 
-    it.each(['8:00', '13PM', 'noon'])('rejects the malformed clock time %j at the schema', async (startTime) => {
-      app = await createApp();
-
-      const response = await app.inject({ method: 'POST', url: '/classes', headers: auth, payload: { ...createBody, startTime } });
-
-      expect(response.statusCode).toBe(422);
-    });
-
     it('PATCHes with a CSULB range, writing both normalized times', async () => {
       const updateClass = vi.fn().mockResolvedValue(classRecord());
       app = await createApp({ listClasses: vi.fn().mockResolvedValue([classRecord()]), updateClass });
@@ -726,14 +803,79 @@ describe('classes routes', () => {
       expect(updateClass).toHaveBeenCalledWith('valid-access-token', classRecord().id, { startTime: '12:30', endTime: '15:15' });
     });
 
-    it('PATCHes a single AM/PM time against the stored other end', async () => {
+    it.each([
+      [{ endTime: '9:00 PM' }, { endTime: '21:00' }],
+      [{ startTime: '11:25 AM' }, { startTime: '11:25' }],
+    ])('PATCHes a single AM/PM time against the stored other end (%j)', async (payload, values) => {
       const updateClass = vi.fn().mockResolvedValue(classRecord());
-      app = await createApp({ listClasses: vi.fn().mockResolvedValue([classRecord()]), updateClass });
+      const stored = classRecord({ startTime: '11:00:00', endTime: '12:15:00' });
+      app = await createApp({ listClasses: vi.fn().mockResolvedValue([stored]), updateClass });
 
-      const response = await app.inject({ method: 'PATCH', url: classUrl, headers: auth, payload: { endTime: '12:45 PM' } });
+      const response = await app.inject({ method: 'PATCH', url: classUrl, headers: auth, payload });
 
       expect(response.statusCode).toBe(200);
-      expect(updateClass).toHaveBeenCalledWith('valid-access-token', classRecord().id, { endTime: '12:45' });
+      expect(updateClass).toHaveBeenCalledWith('valid-access-token', stored.id, values);
+    });
+
+    it.each([
+      [{ startTime: '05:59' }, 'Class start time must be 6:00 AM or later.'],
+      [{ startTime: '11:51' }, 'A class must be at least 25 minutes long.'],
+      [{ endTime: '11:24' }, 'A class must be at least 25 minutes long.'],
+      [{ endTime: '21:01' }, 'A class cannot be longer than 10 hours.'],
+      [{ time: '6-6:24AM' }, 'A class must be at least 25 minutes long.'],
+    ])('rejects a PATCH with invalid merged times (%j)', async (payload, message) => {
+      const updateClass = vi.fn();
+      app = await createApp({ listClasses: vi.fn().mockResolvedValue([classRecord()]), updateClass });
+
+      const response = await app.inject({ method: 'PATCH', url: classUrl, headers: auth, payload });
+
+      expect(response.statusCode).toBe(422);
+      expect(response.json()).toMatchObject({ error: { code: 'VALIDATION_ERROR', message } });
+      expect(updateClass).not.toHaveBeenCalled();
+    });
+
+    it('allows renaming a legacy early class without changing its time', async () => {
+      const stored = classRecord({ startTime: '05:00:00', endTime: '05:45:00' });
+      const updateClass = vi.fn().mockResolvedValue(stored);
+      app = await createApp({ listClasses: vi.fn().mockResolvedValue([stored]), updateClass });
+      const payload = { courseCode: 'CECS 492', courseName: 'Capstone' };
+
+      const response = await app.inject({ method: 'PATCH', url: classUrl, headers: auth, payload });
+
+      expect(response.statusCode).toBe(200);
+      expect(updateClass).toHaveBeenCalledWith('valid-access-token', stored.id, payload);
+    });
+
+    it('allows renaming a legacy class when the unchanged schedule is sent back', async () => {
+      const stored = classRecord({ startTime: '05:00:00', endTime: '05:45:00' });
+      const updateClass = vi.fn().mockResolvedValue(stored);
+      app = await createApp({ listClasses: vi.fn().mockResolvedValue([stored]), updateClass });
+      const payload = { courseName: 'Capstone', weekdays: stored.weekdays, startTime: '05:00', endTime: '05:45' };
+
+      const response = await app.inject({ method: 'PATCH', url: classUrl, headers: auth, payload });
+
+      expect(response.statusCode).toBe(200);
+    });
+
+    it('rejects a weekday change on a legacy early class with a displayable 422', async () => {
+      const stored = classRecord({ startTime: '05:00:00', endTime: '05:45:00' });
+      const updateClass = vi.fn();
+      app = await createApp({ listClasses: vi.fn().mockResolvedValue([stored]), updateClass });
+
+      const response = await app.inject({ method: 'PATCH', url: classUrl, headers: auth, payload: { weekdays: [5] } });
+
+      expect(response.statusCode).toBe(422);
+      expect(response.json()).toMatchObject({ error: { message: 'Class start time must be 6:00 AM or later.' } });
+      expect(updateClass).not.toHaveBeenCalled();
+    });
+
+    it('turns a database check violation into a 422', async () => {
+      const updateClass = vi.fn().mockRejectedValue({ code: '23514' });
+      app = await createApp({ listClasses: vi.fn().mockResolvedValue([classRecord()]), updateClass });
+
+      const response = await app.inject({ method: 'PATCH', url: classUrl, headers: auth, payload: { endTime: '9:00 PM' } });
+
+      expect(response.statusCode).toBe(422);
     });
 
     it('returns stored times in 24-hour form', async () => {

@@ -3,8 +3,8 @@ import { AppError } from '../../common/errors/app-error.js';
 import { ErrorCode } from '../../common/errors/error-codes.js';
 import type { CampusDestinationRecord, ExternalPlacesGateway } from '../campus/campus.types.js';
 import { createOutdoorFallbackResolver } from '../campus/outdoor-fallback.js';
-import { findClassConflicts, findDuplicateClass, type ClassSchedule } from './class-conflicts.js';
-import { parseClockTime, parseCsulbTimeRange } from './class-times.js';
+import { findClassConflicts, findDuplicateClass, secondsFromMidnight, type ClassConflict, type ClassSchedule } from './class-conflicts.js';
+import { classTimeError, parseClockTime, parseCsulbTimeRange } from './class-times.js';
 import type {
   ClassRecord,
   ClassTimeRequest,
@@ -16,20 +16,11 @@ import type {
 
 /** Raised by the `classes_prevent_time_conflict` trigger (exclusion_violation). */
 const TIME_CONFLICT_SQLSTATE = '23P01';
+const CHECK_VIOLATION_SQLSTATE = '23514';
 
-function withSeconds(time: string): string {
-  return time.length === 5 ? `${time}:00` : time;
-}
-
-function validateTimeOrder(startTime: string | undefined, endTime: string | undefined): void {
-  if (startTime === undefined || endTime === undefined) return;
-  if (withSeconds(endTime) <= withSeconds(startTime)) {
-    throw new AppError({
-      code: ErrorCode.VALIDATION_ERROR,
-      statusCode: 422,
-      message: 'End time must be later than start time.',
-    });
-  }
+function validateClassTimes(startTime: string, endTime: string): void {
+  const message = classTimeError(startTime, endTime);
+  if (message !== undefined) throw invalidTime(message);
 }
 
 function invalidTime(message: string): AppError {
@@ -150,8 +141,8 @@ async function resolveBuilding(
   return { name: external.name, coordinates: { latitude: external.latitude, longitude: external.longitude } };
 }
 
-function isTimeConflictViolation(cause: unknown): boolean {
-  return typeof cause === 'object' && cause !== null && 'code' in cause && cause.code === TIME_CONFLICT_SQLSTATE;
+function sqlState(cause: unknown): unknown {
+  return typeof cause === 'object' && cause !== null && 'code' in cause ? cause.code : undefined;
 }
 
 function assertSchedulable(schedule: ClassSchedule, existing: readonly ClassRecord[], ignoreClassId?: string): void {
@@ -168,11 +159,28 @@ function assertSchedulable(schedule: ClassSchedule, existing: readonly ClassReco
   if (conflicts.length > 0) throw timeConflictError(conflicts);
 }
 
-function timeConflictError(conflicts: ReturnType<typeof findClassConflicts>, cause?: unknown): AppError {
+function timeConflictError(conflicts: ClassConflict[], cause?: unknown): AppError {
+  const courses = new Map<string, { course: string; days: string[]; time: string }>();
+  for (const conflict of conflicts) {
+    const existing = courses.get(conflict.existingClassId);
+    if (existing === undefined) {
+      courses.set(conflict.existingClassId, {
+        course: conflict.existingCourse,
+        days: [conflict.day],
+        time: conflict.existingTime,
+      });
+    } else {
+      existing.days.push(conflict.day);
+    }
+  }
+  const meetings = [...courses.values()].map(({ course, days, time }) =>
+    `${course} on ${days.join(', ')} (${time})`);
   return new AppError({
     code: ErrorCode.CLASS_TIME_CONFLICT,
     statusCode: 409,
-    message: 'This class conflicts with an existing class.',
+    message: meetings.length === 0
+      ? 'This class conflicts with an existing class. Refresh your schedule and try a different time.'
+      : `This class conflicts with ${meetings.join(' and ')}.`,
     details: { conflicts },
     ...(cause === undefined ? {} : { cause }),
   });
@@ -193,7 +201,10 @@ export function createClassesService(gateway: SupabaseResources, externalPlaces:
     try {
       return await write();
     } catch (cause) {
-      if (!isTimeConflictViolation(cause)) throw cause;
+      if (sqlState(cause) === CHECK_VIOLATION_SQLSTATE) {
+        throw invalidTime('This class could not be saved with these values. Refresh your schedule and try again.');
+      }
+      if (sqlState(cause) !== TIME_CONFLICT_SQLSTATE) throw cause;
       const current = await gateway.listClasses(accessToken);
       throw timeConflictError(findClassConflicts(schedule, current, ignoreClassId), cause);
     }
@@ -246,7 +257,7 @@ export function createClassesService(gateway: SupabaseResources, externalPlaces:
     list: (accessToken: string) => gateway.listClasses(accessToken),
     create: async (accessToken: string, userId: string, request: CreateClassRequest) => {
       const input = toCreateInput(request);
-      validateTimeOrder(input.startTime, input.endTime);
+      validateClassTimes(input.startTime, input.endTime);
       assertSchedulable(input, await gateway.listClasses(accessToken));
       const location = await resolveLocation(input.isOnline === true, input.building);
       return persistOrExplainConflict(accessToken, input, undefined, () =>
@@ -255,9 +266,7 @@ export function createClassesService(gateway: SupabaseResources, externalPlaces:
     },
     update: async (accessToken: string, classId: string, request: UpdateClassRequest) => {
       const input = toUpdateInput(request);
-      validateTimeOrder(input.startTime, input.endTime);
-      const touchesSchedule = input.courseCode !== undefined || input.weekdays !== undefined ||
-        input.startTime !== undefined || input.endTime !== undefined;
+      const touchesSchedule = input.startTime !== undefined || input.endTime !== undefined || input.courseCode !== undefined || input.weekdays !== undefined;
       const touchesLocation = input.isOnline !== undefined || input.building !== undefined;
       const needsStored = touchesSchedule || (touchesLocation && input.isOnline !== true);
       const existing = needsStored ? await gateway.listClasses(accessToken) : [];
@@ -271,7 +280,11 @@ export function createClassesService(gateway: SupabaseResources, externalPlaces:
           startTime: input.startTime ?? stored.startTime,
           endTime: input.endTime ?? stored.endTime,
         };
-        validateTimeOrder(schedule.startTime, schedule.endTime);
+        const rescheduled =
+          secondsFromMidnight(schedule.startTime) !== secondsFromMidnight(stored.startTime) ||
+          secondsFromMidnight(schedule.endTime) !== secondsFromMidnight(stored.endTime) ||
+          String(schedule.weekdays) !== String(stored.weekdays);
+        if (rescheduled) validateClassTimes(schedule.startTime, schedule.endTime);
         assertSchedulable(schedule, existing, classId);
       }
       const location = await updatedLocation(input, stored);
