@@ -128,6 +128,20 @@ Missing, malformed, expired, or otherwise invalid credentials return a generic
 `401 Authentication required` response. The backend never accepts a user ID
 from request data as proof of identity.
 
+## Class schedules
+
+`POST /classes` accepts a CSULB time range such as `8-8:50AM` in `time`, or a
+pair of `startTime` and `endTime` values. Classes start at or after 6:00 AM and
+end later the same day by 11:59 PM. Meetings last 25 minutes to 10 hours,
+inclusive. Pick any time within those limits. List each meeting weekday once,
+using numbers 1 (Monday) through 7 (Sunday).
+
+`PATCH /classes/:classId` can change either endpoint on its own. The server
+checks the resulting interval when the request sends a time field. Requests
+with invalid fields or meeting times return `422 VALIDATION_ERROR`. Overlaps
+return `409 CLASS_TIME_CONFLICT` with the conflicting courses, days, and
+times in the message when available, plus structured `conflicts` details.
+
 ## Indoor navigation architecture
 
 Indoor navigation spans three codebases. This repository is only the data and

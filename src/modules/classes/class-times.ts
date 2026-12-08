@@ -49,6 +49,18 @@ export function parseClockTime(value: string): string | null {
   return fromTwelveHour(Number(hour), Number(minute), toMeridiem(meridiem));
 }
 
+/** Validates normalized local times, including seconds on stored values. */
+export function classTimeError(startTime: string, endTime: string): string | undefined {
+  const start = secondsFromMidnight(startTime);
+  const end = secondsFromMidnight(endTime);
+  const duration = end - start;
+  if (duration <= 0) return 'End time must be later than start time.';
+  if (start < 6 * 3600) return 'Class start time must be 6:00 AM or later.';
+  if (duration < 25 * 60) return 'A class must be at least 25 minutes long.';
+  if (duration > 10 * 3600) return 'A class cannot be longer than 10 hours.';
+  return undefined;
+}
+
 function meridiemOf(value: string): Meridiem | null {
   const twelve = TWELVE_HOUR.exec(value.trim());
   return twelve === null ? null : toMeridiem(twelve[3] ?? 'A');

@@ -55,12 +55,12 @@ const ClassTimeInputSchema = {
   startTime: Type.Optional(Type.String({
     pattern: CLOCK_TIME_PATTERN,
     example: '11:00',
-    description: 'Local start time: 24-hour "HH:MM" / "HH:MM:SS", or 12-hour "4:00 PM" / "4PM". Omit when sending `time`.',
+    description: 'Local start time at or after 6:00 AM. Use "HH:MM", "HH:MM:SS", "4:00 PM", or "4PM". Omit when sending `time`.',
   })),
   endTime: Type.Optional(Type.String({
     pattern: CLOCK_TIME_PATTERN,
     example: '12:15',
-    description: 'Local end time, same formats as `startTime`. Must be later than `startTime`. Omit when sending `time`.',
+    description: 'Local end time in the same formats as the start. Meetings end by 11:59 PM that day and last 25 minutes to 10 hours. Omit when sending `time`.',
   })),
   time: Type.Optional(Type.String({
     minLength: 1,
@@ -77,6 +77,11 @@ const ClassInputSchema = {
   ...ClassFieldsSchema,
   building: Type.Optional(ClassFieldsSchema.building),
   isOnline: Type.Optional(ClassFieldsSchema.isOnline),
+  weekdays: {
+    ...ClassFieldsSchema.weekdays,
+    uniqueItems: true,
+    description: 'Distinct ISO weekdays the class meets (1 = Monday, 7 = Sunday).',
+  },
   ...ClassTimeInputSchema,
 };
 
@@ -124,8 +129,9 @@ const ClassScheduleConflictResponseSchema = Type.Object(
   },
   {
     description:
-      '`CLASS_TIME_CONFLICT`: the schedule overlaps an existing class on at least one shared weekday; ' +
-      '`conflicts` lists every overlapping class and day.\n\n' +
+      '`CLASS_TIME_CONFLICT` occurs when the schedule overlaps an existing class on a shared weekday. ' +
+      'The message names the conflicting courses, days, and times when available. ' +
+      '`conflicts` lists every overlapping class and day found.\n\n' +
       '`DUPLICATE_CLASS`: the same course code with the same schedule is already on the schedule; ' +
       '`existingClassId` names it.',
   },
@@ -137,6 +143,11 @@ const scheduleConflictDescription =
   'Back-to-back classes are allowed: one ending at 10:00 and one starting at 10:00 do not conflict.\n\n' +
   'A class with an empty `weekdays` list is asynchronous and never conflicts.\n\n' +
   'A conflicting or duplicate class is rejected with 409 and nothing is saved.';
+
+const timeConstraintsDescription =
+  'Classes start at or after 6:00 AM and end later that day by 11:59 PM. ' +
+  'Duration must be between 25 minutes and 10 hours, inclusive. ' +
+  'Times may fall anywhere within these limits.';
 
 const ClassIdParamsSchema = Type.Object({ classId: UuidSchema }, { additionalProperties: false });
 
@@ -187,7 +198,7 @@ export const CreateClassRouteSchema = {
     '---\n\n' +
     'Sending both forms, neither form, or a time that cannot be read ' +
     'returns 422.\n\n' +
-    'An end time that is not later than the start time returns 422.\n\n' +
+    timeConstraintsDescription + '\n\n' +
     scheduleConflictDescription,
   body: Type.Object(ClassInputSchema, { additionalProperties: false }),
   response: {
@@ -198,6 +209,7 @@ export const CreateClassRouteSchema = {
     404: ErrorResponseSchema('Building or address not found.'),
     409: ClassScheduleConflictResponseSchema,
     ...commonErrors,
+    422: ErrorResponseSchema('A class field failed validation, the meeting times are invalid, or an in-person class has no building.'),
   },
 };
 
@@ -219,11 +231,10 @@ export const UpdateClassRouteSchema = {
     '`time` replaces both `startTime` and `endTime` and cannot be ' +
     'combined with either.\n\n' +
     '---\n\n' +
-    'Changing `weekdays`, `time`, `startTime`, `endTime`, or ' +
-    '`courseCode` re-checks the whole class.\n\n' +
-    '---\n\n' +
-    'The end time must stay later than the start time (422), and the ' +
-    'class must not conflict with another class on the schedule (409).\n\n' +
+    'You can send just one endpoint of a meeting. The other endpoint keeps its stored value.\n\n' +
+    'The time limits apply to the resulting meeting only when the times or weekdays change. ' +
+    timeConstraintsDescription + '\n\n' +
+    'Changing a time, the weekdays, or the course code also re-checks the schedule for conflicts.\n\n' +
     scheduleConflictDescription,
   params: ClassIdParamsSchema,
   body: Type.Partial(Type.Object(ClassInputSchema, { additionalProperties: false })),
@@ -235,6 +246,7 @@ export const UpdateClassRouteSchema = {
     404: ErrorResponseSchema('Class not found, or building/address not found.'),
     409: ClassScheduleConflictResponseSchema,
     ...commonErrors,
+    422: ErrorResponseSchema('No fields were sent, a class field or updated meeting time is invalid, or the resulting in-person class has no building.'),
   },
 };
 

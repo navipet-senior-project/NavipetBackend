@@ -1,6 +1,28 @@
 import { describe, expect, it } from 'vitest';
 
-import { parseClockTime, parseCsulbTimeRange } from '../../src/modules/classes/class-times.js';
+import { classTimeError, parseClockTime, parseCsulbTimeRange } from '../../src/modules/classes/class-times.js';
+
+describe('classTimeError', () => {
+  it.each([
+    ['06:00', '06:25:00'],
+    ['06:00:00', '16:00'],
+    ['06:17:30', '07:07:30'],
+    ['23:09', '23:59'],
+    ['23:00', '23:59:59'],
+  ])('allows %s–%s', (start, end) => {
+    expect(classTimeError(start, end)).toBeUndefined();
+  });
+
+  it.each([
+    ['05:59:59', '07:00', 'Class start time must be 6:00 AM or later.'],
+    ['06:00', '06:24:59', 'A class must be at least 25 minutes long.'],
+    ['06:00', '16:00:01', 'A class cannot be longer than 10 hours.'],
+    ['06:00', '06:00:00', 'End time must be later than start time.'],
+    ['23:00', '01:00', 'End time must be later than start time.'],
+  ])('rejects %s–%s', (start, end, message) => {
+    expect(classTimeError(start, end)).toBe(message);
+  });
+});
 
 describe('parseClockTime', () => {
   it.each([
